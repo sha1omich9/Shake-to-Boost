@@ -1,0 +1,4 @@
+allow magisk gsensor_device chr_file { open read write ioctl getattr map lock }
+allow magisk als_ps_device chr_file { open read write ioctl getattr map lock }
+allow su gsensor_device chr_file { open read write ioctl getattr map lock }
+allow su als_ps_device chr_file { open read write ioctl getattr map lock }

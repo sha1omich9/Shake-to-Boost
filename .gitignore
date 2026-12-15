@@ -1,0 +1,5 @@
+dist/
+*.o
+*.log
+.DS_Store
+module/bin/shake_boostd
