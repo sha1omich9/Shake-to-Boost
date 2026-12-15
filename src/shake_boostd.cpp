@@ -1,4 +1,4 @@
-// Shake-to-Boost v2.1.0 - universal ARM64 Android daemon.
+// Shake-to-Boost v2.1.1 - universal ARM64 Android daemon.
 //
 // Design rules implemented here (docs/RAG_CONTEXT.md):
 //  - accelerometer discovery through evdev/IIO with EVIOCGABS calibration;
@@ -91,8 +91,8 @@
 #define IOPRIO_CLASS_NONE 0
 #endif
 
-static const char* kVersion = "v2.1.0";
-static const int kVersionCode = 210;
+static const char* kVersion = "v2.1.1";
+static const int kVersionCode = 211;
 
 // ---------------------------------------------------------------------------
 // Small POSIX/C++ helpers
@@ -4939,7 +4939,7 @@ class Daemon {
         write_status();
 
         if (!open_sensor()) {
-            LOGW("sensor", "no accelerometer backend; manual boost and WebUI still work");
+            LOGW("sensor", "no accelerometer backend; manual boost still works");
         }
 
         if (!setup_signals()) return 1;

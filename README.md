@@ -1,10 +1,10 @@
-# Shake-to-Boost v2.1.0
+# Shake-to-Boost v2.1.1
 
 A Magisk module that adds a short boost mode when you shake your phone.
 
 ## About and Compatibility
 
-- **Shake-to-Boost v2.1.0** is a module for rooted Android devices (Magisk).
+- **Shake-to-Boost v2.1.1** is a module for rooted Android devices (Magisk).
 - When you shake the phone, the module temporarily raises CPU and GPU frequencies, increases storage read-ahead, and gives priority back to the active app.
 - All changes are reversible: settings return to their original values after the boost.
 - This project was developed and tested **exclusively on Redmi Note 8 Pro (`begonia`, MediaTek Helio G90T)**.
@@ -14,22 +14,21 @@ A Magisk module that adds a short boost mode when you shake your phone.
 
 ## Install via Magisk
 
-1. Download `shake_boost-v2.1.0.zip` from **Releases**.
+1. Download `shake_boost-v2.1.1.zip` from **Releases**.
 2. Open **Magisk**.
 3. Go to **Modules**.
 4. Tap **Install from storage**.
-5. Select the downloaded `shake_boost-v2.1.0.zip` archive.
+5. Select the downloaded `shake_boost-v2.1.1.zip` archive.
 6. Wait for installation to finish and **reboot your phone**.
 
 After reboot, the module starts automatically.
 
 ## Configuration
 
-- The WebUI is disabled.
+- The WebUI has been removed; there is no HTML interface.
 - Control and tuning are done through text configs in `/data/adb/modules/shake_boost/config/`:
   - `tuning.conf` — shake threshold, cooldown, and other parameters;
-  - `whitelist.conf` — processes that are never frozen;
-  - `blacklist_daemons.conf` — daemon exclusion list.
+  - `whitelist.conf` — processes that are never frozen.
 - After editing a config, reload the module in Magisk.
 
 ## Disclaimer and AI Development

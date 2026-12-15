@@ -1,9 +1,9 @@
 #!/system/bin/sh
-# Shake-to-Boost v2.1.0 installer checks (Magisk/KernelSU customize.sh).
+# Shake-to-Boost v2.1.1 installer checks (Magisk/KernelSU customize.sh).
 
 SKIPUNZIP=0
 
-ui_print "- Shake-to-Boost v2.1.0"
+ui_print "- Shake-to-Boost v2.1.1"
 ui_print "- ABI: $(getprop ro.product.cpu.abi)"
 
 abi=$(getprop ro.product.cpu.abi 2>/dev/null)

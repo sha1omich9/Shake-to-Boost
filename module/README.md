@@ -1,4 +1,4 @@
-# Shake-to-Boost v2.1.0 — module files
+# Shake-to-Boost v2.1.1 — module files
 
 This directory is the complete Magisk / KernelSU / APatch module payload.
 
@@ -16,11 +16,9 @@ This directory is the complete Magisk / KernelSU / APatch module payload.
 | `config/tuning.conf` | detector/boost settings (`enable_freeze=false`, `enable_single_peak=false`) |
 | `config/whitelist.conf` | never freeze these processes (does not hide foreground app) |
 | `sepolicy.rule` | access to MTK `/dev/gsensor` and `/dev/als_ps` |
-| `webroot/index.html` | offline WebUI, no HTTP server, atomic config save |
 
 Logs: `/data/adb/modules/shake_boost/logs/daemon.log`, `decisions.log`,
 `boost_trace.log` (all rotate at `log_max_kb * 1024`, default 256 KiB).
 State: `/data/adb/shake_boost/state/status.json`.
-The dead `blacklist_daemons.conf` / page-out feature was removed.
 
 License: Apache License 2.0, Copyright 2026 @sha1omich9 (see `LICENSE`).

@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# Shake-to-Boost v2.1.0 uninstaller.
+# Shake-to-Boost v2.1.1 uninstaller.
 # Stops supervisor and daemon, waits for daemon rollback, runs binary restore
 # and a verified shell fallback, then removes runtime only when all journals
 # are resolved.

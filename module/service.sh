@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# Shake-to-Boost v2.1.0 late_start service.
+# Shake-to-Boost v2.1.1 late_start service.
 # Magisk/KernelSU run this as root; it must always exit 0.
 
 MODDIR=${0%/*}

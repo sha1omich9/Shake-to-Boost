@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Shake-to-Boost v2.1.0 build script.
+# Shake-to-Boost v2.1.1 build script.
 # Cross-compiles a static AArch64 musl binary and packs a clean module ZIP
 # containing exactly the files inside module/.
 
@@ -99,7 +99,7 @@ done
 echo "==> packaging $ZIP_NAME from module/ (deterministic)"
 rm -f "$ZIP"
 chmod 0755 module/*.sh module/bin/shake_boostd
-chmod 0644 module/module.prop module/config/*.conf module/webroot/index.html \
+chmod 0644 module/module.prop module/config/*.conf \
     module/README.md module/LICENSE module/sepolicy.rule
 # Fixed timestamp, sorted file list, stripped extra fields: the same source
 # tree always produces byte-identical ZIP output.
@@ -111,7 +111,7 @@ echo "==> validating archive"
 REQUIRED="module.prop service.sh supervisor.sh stop_helpers.sh restore_fallback.sh \
 action.sh uninstall.sh customize.sh \
 bin/shake_boostd config/tuning.conf config/whitelist.conf \
-sepolicy.rule webroot/index.html README.md LICENSE"
+sepolicy.rule README.md LICENSE"
 LIST="$(unzip -Z1 "$ZIP")"
 for f in $REQUIRED; do
     echo "$LIST" | grep -qx "$f" || {
