@@ -4,3 +4,5 @@ dist/
 .DS_Store
 module/bin/shake_boostd
 *.zip
+
+/module/overlay/shake_boost_overlay.apk

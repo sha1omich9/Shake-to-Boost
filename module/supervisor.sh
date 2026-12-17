@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# Shake-to-Boost v2.1.1 daemon supervisor.
+# Shake-to-Boost v2.2.0 daemon supervisor.
 # Started in the background by service.sh; keeps its own PID in
 # $RUNDIR/supervisor.pid and stops when the module/binary disappears or a
 # stop.requested marker is present.

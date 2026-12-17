@@ -1,4 +1,4 @@
-// Shake-to-Boost v2.1.1 - universal ARM64 Android daemon.
+// Shake-to-Boost v2.2.0 - universal ARM64 Android daemon.
 //
 // Design rules implemented here (docs/RAG_CONTEXT.md):
 //  - accelerometer discovery through evdev/IIO with EVIOCGABS calibration;
@@ -91,8 +91,8 @@
 #define IOPRIO_CLASS_NONE 0
 #endif
 
-static const char* kVersion = "v2.1.1";
-static const int kVersionCode = 211;
+static const char* kVersion = "v2.2.0";
+static const int kVersionCode = 220;
 
 // ---------------------------------------------------------------------------
 // Small POSIX/C++ helpers
@@ -303,7 +303,7 @@ static bool glob_match(const std::string& pattern, const std::string& text) {
 
 // Executes a binary directly (never through a shell).  Used only for Android
 // vendor commands that have no syscall equivalent (ndc/iw/vibrator).
-static std::string exec_capture(const std::vector<std::string>& args, int timeout_ms, int* rc) {
+static std::string exec_capture(const std::vector<std::string>& args, int timeout_ms, int* rc, size_t max_out = 8192) {
     if (rc) *rc = -1;
     if (args.empty()) return std::string();
     if (access(args[0].c_str(), X_OK) != 0) return std::string();
@@ -357,7 +357,10 @@ static std::string exec_capture(const std::vector<std::string>& args, int timeou
         if (pr == 0) { timed_out = true; break; }
         ssize_t n = read(pipefd[0], buf, sizeof(buf));
         if (n > 0) {
-            if (out.size() < 8192) out.append(buf, static_cast<size_t>(n));
+            if (out.size() < max_out) {
+                size_t to_append = std::min(static_cast<size_t>(n), max_out - out.size());
+                out.append(buf, to_append);
+            }
             continue;
         }
         if (n == 0) break;
@@ -517,6 +520,11 @@ static RotatingLog* g_decisions = nullptr;
 // Configuration
 // ---------------------------------------------------------------------------
 
+// Companion overlay APK contract (installed by the Magisk module scripts).
+static const char* const kOverlayPackage = "com.shakeboost.overlay";
+static const char* const kOverlayTriggerAction = "com.shakeboost.overlay.TRIGGER";
+static const char* const kOverlayTriggerComponent = "com.shakeboost.overlay/.OverlayTriggerReceiver";
+
 struct Config {
     std::string detector_profile = "standard";
     double shake_threshold_g = 2.0;
@@ -551,7 +559,17 @@ struct Config {
     int minimal_renice_value = -5;
     bool enable_gpu = true;
     bool enable_readahead = true;
-    bool enable_freeze = false;
+    bool enable_freeze = true;
+    bool enable_thread_affinity = true;
+    bool enable_trim_before_freeze = true;
+    int trim_timeout_ms = 500;
+    int trim_total_budget_ms = 3000;
+    bool enable_compact = false;
+    bool enable_schedtune = true;
+    int schedtune_boost = 80;
+    bool enable_shield = true;
+    bool enable_irq_affinity = true;
+    bool enable_overlay_trigger = true;
     bool pressure_gate = false;
     double pressure_cpu_max = 10.0;
     double pressure_mem_max = 5.0;
@@ -732,6 +750,36 @@ static void load_config() {
         } else if (key == "enable_freeze") {
             bool b = c.enable_freeze;
             if (parse_bool(val, b)) c.enable_freeze = b;
+        } else if (key == "enable_thread_affinity") {
+            bool b = c.enable_thread_affinity;
+            if (parse_bool(val, b)) c.enable_thread_affinity = b;
+        } else if (key == "enable_trim_before_freeze") {
+            bool b = c.enable_trim_before_freeze;
+            if (parse_bool(val, b)) c.enable_trim_before_freeze = b;
+        } else if (key == "trim_timeout_ms") {
+            long long v = strtoll(val.c_str(), &end, 10);
+            if (end != val.c_str() && errno == 0) c.trim_timeout_ms = clamp_int(v, 100, 5000);
+        } else if (key == "trim_total_budget_ms") {
+            long long v = strtoll(val.c_str(), &end, 10);
+            if (end != val.c_str() && errno == 0) c.trim_total_budget_ms = clamp_int(v, 500, 15000);
+        } else if (key == "enable_compact") {
+            bool b = c.enable_compact;
+            if (parse_bool(val, b)) c.enable_compact = b;
+        } else if (key == "enable_schedtune") {
+            bool b = c.enable_schedtune;
+            if (parse_bool(val, b)) c.enable_schedtune = b;
+        } else if (key == "enable_shield") {
+            bool b = c.enable_shield;
+            if (parse_bool(val, b)) c.enable_shield = b;
+        } else if (key == "enable_irq_affinity") {
+            bool b = c.enable_irq_affinity;
+            if (parse_bool(val, b)) c.enable_irq_affinity = b;
+        } else if (key == "enable_overlay_trigger") {
+            bool b = c.enable_overlay_trigger;
+            if (parse_bool(val, b)) c.enable_overlay_trigger = b;
+        } else if (key == "schedtune_boost") {
+            long long v = strtoll(val.c_str(), &end, 10);
+            if (end != val.c_str() && errno == 0) c.schedtune_boost = clamp_int(v, 0, 100);
         } else if (key == "pressure_gate") {
             bool b = c.pressure_gate;
             if (parse_bool(val, b)) c.pressure_gate = b;
@@ -765,6 +813,115 @@ static void load_config() {
 static Config config_copy() {
     std::lock_guard<std::mutex> lk(g_cfg_mu);
     return g_cfg;
+}
+
+// Pure argv builder for the asynchronous companion-APK broadcast trigger.
+// Kept separate from spawning so the exact command line is unit-testable
+// without touching a device.
+static std::vector<std::string> build_overlay_trigger_args(bool use_am,
+                                                           const std::string& exe,
+                                                           long long token) {
+    std::vector<std::string> args;
+    args.push_back(exe);
+    if (!use_am) args.push_back("activity");
+    args.push_back("broadcast");
+    // FLAG_INCLUDE_STOPPED_PACKAGES (0x00000020): the companion APK has no
+    // launcher and is normally in stopped state until the first trigger.
+    args.push_back("-f");
+    args.push_back("0x00000020");
+    args.push_back("-a");
+    args.push_back(kOverlayTriggerAction);
+    args.push_back("-n");
+    args.push_back(kOverlayTriggerComponent);
+    args.push_back("--es");
+    args.push_back("token");
+    args.push_back(std::to_string(token));
+    return args;
+}
+
+// Fire-and-forget companion overlay trigger (v2.2 Step 2.4).
+// Double-fork so the boost worker never waits for `am`/`cmd` and the
+// intermediate child is reaped immediately; failures are logged and never
+// affect boost/restore state.
+static bool spawn_overlay_trigger(const Config& cfg) {
+    if (!cfg.enable_overlay_trigger) return true;
+
+    bool use_am = access("/system/bin/am", X_OK) == 0;
+    bool use_cmd = !use_am && access("/system/bin/cmd", X_OK) == 0;
+    if (!use_am && !use_cmd) {
+        LOGW("overlay", "trigger skipped: neither /system/bin/am nor /system/bin/cmd available");
+        return false;
+    }
+    std::string exe = use_am ? "/system/bin/am" : "/system/bin/cmd";
+    std::vector<std::string> args = build_overlay_trigger_args(use_am, exe, now_ms());
+    std::vector<char*> argv;
+    argv.reserve(args.size() + 1);
+    for (auto& a : args) argv.push_back(const_cast<char*>(a.c_str()));
+    argv.push_back(nullptr);
+
+    int devnull = open("/dev/null", O_RDWR | O_CLOEXEC);
+    if (devnull < 0) {
+        LOGW("overlay", "trigger skipped: cannot open /dev/null: %s", strerror(errno));
+        return false;
+    }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        int err = errno;
+        close(devnull);
+        LOGW("overlay", "trigger fork failed: %s", strerror(err));
+        return false;
+    }
+    if (pid == 0) {
+        // Async-signal-safe calls only until execv.
+        setsid();
+        sigset_t empty_mask;
+        sigemptyset(&empty_mask);
+        sigprocmask(SIG_SETMASK, &empty_mask, nullptr);
+        dup2(devnull, STDIN_FILENO);
+        dup2(devnull, STDOUT_FILENO);
+        dup2(devnull, STDERR_FILENO);
+        if (devnull > STDERR_FILENO) close(devnull);
+        pid_t grandchild = fork();
+        if (grandchild < 0) _exit(126);
+        if (grandchild > 0) _exit(0);
+        execv(argv[0], argv.data());
+        _exit(127);
+    }
+    close(devnull);
+
+    // Reap the intermediate child (it exits right after the second fork).
+    int status = 0;
+    pid_t waited = 0;
+    int64_t deadline = now_ms() + 100;
+    for (;;) {
+        waited = waitpid(pid, &status, WNOHANG);
+        if (waited == pid) break;
+        if (waited < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (now_ms() >= deadline) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    if (waited != pid) {
+        try {
+            std::thread([pid]() {
+                int st = 0;
+                while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+            }).detach();
+        } catch (const std::exception&) {
+            LOGW("overlay", "cannot start reaper for trigger helper pid %d", static_cast<int>(pid));
+        }
+        LOGW("overlay", "trigger helper pid %d did not exit promptly", static_cast<int>(pid));
+        return false;
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        LOGW("overlay", "trigger helper failed (status=%d)", status);
+        return false;
+    }
+    LOGI("overlay", "companion trigger dispatched via %s", exe.c_str());
+    return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -838,6 +995,16 @@ struct VibratorProfile {
     std::string timed_enable;
 };
 
+struct StuneNode {
+    std::string path;
+    std::string boost_path;
+    std::string prefer_idle_path;
+    std::string boost_value;
+    std::string prefer_idle_value;
+    bool w_boost = false;
+    bool w_prefer_idle = false;
+};
+
 struct HardwareSummary {
     CpuInfo cpu;
     GpuInfo gpu;
@@ -850,6 +1017,7 @@ struct HardwareSummary {
     double pressure_cpu = -1.0;
     double pressure_mem = -1.0;
     std::string top_app;
+    std::vector<StuneNode> stune;
 };
 
 static std::vector<std::string> list_dir(const std::string& path) {
@@ -912,6 +1080,52 @@ static std::string mask_to_string(unsigned long long mask) {
     char buf[32];
     if (mask > 0xffffffffULL) std::snprintf(buf, sizeof(buf), "%016llx", mask);
     else std::snprintf(buf, sizeof(buf), "%08llx", mask & 0xffffffffULL);
+    return std::string(buf);
+}
+
+static bool is_touch_display_irq_name(const std::string& name) {
+    std::string n = lower_copy(name);
+    static const char* const touch_patterns[] = {
+        "touch", "tpd", "goodix", "focal", "ft5", "nvt", "novatek", "synaptic",
+        "nt36", "mxt", "ilitek", "ili2", "ts-spi"
+    };
+    static const char* const display_patterns[] = {
+        "dsi", "drm", "lcm", "disp", "mdp", "ovl", "mutex", "esd", "display", "panel"
+    };
+    for (const char* p : touch_patterns) {
+        if (contains(n, p)) return true;
+    }
+    for (const char* p : display_patterns) {
+        if (contains(n, p)) return true;
+    }
+    return false;
+}
+
+// IRQ affinity masks use hex, never the decimal/range parser for CPU lists.
+static unsigned long long parse_irq_hex_mask(const std::string& raw) {
+    std::string s = trim(raw);
+    std::string cleaned;
+    cleaned.reserve(s.size());
+    for (char c : s) {
+        if (c == ',' || c == ' ' || c == '\t') continue;
+        cleaned.push_back(c);
+    }
+    if (cleaned.empty()) return 0;
+    for (char c : cleaned) {
+        bool hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+                   (c >= 'A' && c <= 'F');
+        if (!hex) return 0;
+    }
+    errno = 0;
+    char* end = nullptr;
+    unsigned long long v = strtoull(cleaned.c_str(), &end, 16);
+    if (errno != 0 || end == cleaned.c_str() || *end != '\0') return 0;
+    return v;
+}
+
+static std::string format_irq_mask_hex(unsigned long long mask) {
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%llx", mask);
     return std::string(buf);
 }
 
@@ -1230,6 +1444,99 @@ static std::string detect_cgroup_version() {
     return "none";
 }
 
+static std::vector<StuneNode> discover_stune() {
+    std::vector<StuneNode> out;
+    std::vector<std::string> candidates;
+
+    // Known fixed paths
+    const char* fixed[] = {
+        "/dev/stune/top-app",
+        "/sys/fs/cgroup/stune/top-app",
+        "/sys/fs/cgroup/schedtune/top-app",
+    };
+    for (const char* p : fixed) {
+        candidates.push_back(p);
+    }
+
+    // Scan /proc/mounts for stune mountpoints
+    std::ifstream in("/proc/mounts");
+    std::string line;
+    while (std::getline(in, line)) {
+        std::vector<std::string> f;
+        std::stringstream ss(line);
+        std::string tok;
+        while (ss >> tok) f.push_back(tok);
+        if (f.size() < 3) continue;
+        std::string fstype = f[2];
+        std::string mp = f[1];
+        if (fstype == "stune" || contains(mp, "/stune")) {
+            std::string top_app = mp;
+            if (top_app.back() != '/') top_app += '/';
+            top_app += "top-app";
+            candidates.push_back(top_app);
+        }
+    }
+
+    // Deduplicate
+    std::sort(candidates.begin(), candidates.end());
+    candidates.erase(std::unique(candidates.begin(), candidates.end()), candidates.end());
+
+    for (const auto& base : candidates) {
+        StuneNode node;
+        node.path = base;
+        node.boost_path = base + "/schedtune.boost";
+        node.prefer_idle_path = base + "/schedtune.prefer_idle";
+
+        if (!exists(node.boost_path) && !exists(node.prefer_idle_path)) continue;
+
+        if (readable(node.boost_path)) {
+            node.boost_value = trim(read_text(node.boost_path, 64));
+            node.w_boost = writable(node.boost_path);
+        }
+        if (readable(node.prefer_idle_path)) {
+            node.prefer_idle_value = trim(read_text(node.prefer_idle_path, 64));
+            node.w_prefer_idle = writable(node.prefer_idle_path);
+        }
+
+        if (node.w_boost || node.w_prefer_idle) {
+            out.push_back(node);
+            LOGI("hw", "stune node: %s boost=%s prefer_idle=%s w_boost=%d w_prefer=%d",
+                 node.path.c_str(), node.boost_value.c_str(), node.prefer_idle_value.c_str(),
+                 node.w_boost ? 1 : 0, node.w_prefer_idle ? 1 : 0);
+        }
+    }
+    return out;
+}
+
+// Refresh stune node values from filesystem right before journal/apply.
+// Returns true if at least one node remains writable after refresh.
+static bool refresh_stune_values(std::vector<StuneNode>& nodes) {
+    bool any_writable = false;
+    for (auto& node : nodes) {
+        if (node.w_boost) {
+            std::string val = trim(read_text(node.boost_path, 64));
+            if (val.empty()) {
+                LOGW("stune", "boost value unreadable/empty for %s, disabling boost write", node.boost_path.c_str());
+                node.w_boost = false;
+            } else {
+                node.boost_value = val;
+                any_writable = true;
+            }
+        }
+        if (node.w_prefer_idle) {
+            std::string val = trim(read_text(node.prefer_idle_path, 64));
+            if (val.empty()) {
+                LOGW("stune", "prefer_idle value unreadable/empty for %s, disabling prefer_idle write", node.prefer_idle_path.c_str());
+                node.w_prefer_idle = false;
+            } else {
+                node.prefer_idle_value = val;
+                any_writable = true;
+            }
+        }
+    }
+    return any_writable;
+}
+
 static double pressure_avg10(const std::string& path) {
     std::ifstream in(path);
     std::string line;
@@ -1289,7 +1596,21 @@ static bool is_desktop_ident(const std::string& ident) {
     return false;
 }
 
+static bool is_launcher_ident(const std::string& ident) {
+    static const char* words[] = {
+        "launcher", "lawnchair", "trebuchet", "quickstep", "fallbackhome",
+        "miui.home", "oneplus.home", "keyguard"
+    };
+    for (const char* w : words) {
+        if (contains(ident, w)) return true;
+    }
+    return false;
+}
+
 static bool is_foreground_protected(const std::string& ident) {
+    // The companion overlay package is a transient helper and must never be
+    // selected as the boosted foreground app.
+    if (contains(ident, kOverlayPackage)) return true;
     static const char* words[] = {
         "system_server", "surfaceflinger", "zygote", "android.process.",
         "inputmethod", "swiftkey", "gboard", "keyboard", "provider"
@@ -1298,6 +1619,20 @@ static bool is_foreground_protected(const std::string& ident) {
         if (contains(ident, w)) return true;
     }
     return false;
+}
+
+static bool is_ui_thread_comm(const std::string& comm) {
+    if (comm == "RenderThread") return true;
+    if (starts_with(comm, "hwuiTask")) return true;
+    return false;
+}
+
+static bool is_input_dispatcher_comm(const std::string& comm) {
+    return comm == "InputDispatcher";
+}
+
+static bool is_surfaceflinger_main_comm(const std::string& comm) {
+    return comm == "surfaceflinger";
 }
 
 // Android gives every app process the package name as argv[0]. Helper
@@ -1363,8 +1698,17 @@ static ForegroundInfo select_foreground(const std::vector<FgCandidate>& cands) {
         }
     }
     // SystemUI can remain in foreground with oom=-800 while a real app is
-    // resumed. A user app must win over any desktop candidate.
+    // resumed. A user app must win over any desktop candidate. However a
+    // stale helper process (for example the Google app) can stay in top-app
+    // with oom=0 while the real launcher is resumed; when a launcher candidate
+    // is present in top-app with oom <= the app candidate, prefer the desktop
+    // fail-safe (minimal boost) so the launcher/Binder are never frozen.
     const FgCandidate* best = best_app ? best_app : best_desktop;
+    if (best_app && best_desktop && is_launcher_ident(best_desktop->ident) &&
+        contains(best_desktop->source, "top-app") &&
+        best_desktop->oom <= best_app->oom) {
+        best = best_desktop;
+    }
     if (!best) return fg;
     fg.pid = best->pid;
     fg.uid = best->uid;
@@ -1460,6 +1804,7 @@ static HardwareSummary discover_hardware() {
     h.pressure_cpu = pressure_avg10("/proc/pressure/cpu");
     h.pressure_mem = pressure_avg10("/proc/pressure/memory");
     h.top_app = top_app_path();
+    h.stune = discover_stune();
     return h;
 }
 
@@ -1522,6 +1867,22 @@ static long long read_oom(pid_t pid) {
 
 static unsigned long long proc_starttime(pid_t pid) {
     std::string stat = read_text("/proc/" + std::to_string(pid) + "/stat", 2048);
+    size_t rp = stat.rfind(')');
+    if (rp == std::string::npos) return 0;
+    std::stringstream ss(stat.substr(rp + 1));
+    std::string tok;
+    int idx = 2;
+    while (ss >> tok) {
+        ++idx;
+        if (idx == 22) {
+            return strtoull(tok.c_str(), nullptr, 10);
+        }
+    }
+    return 0;
+}
+
+static unsigned long long proc_task_starttime(pid_t pid, pid_t tid) {
+    std::string stat = read_text("/proc/" + std::to_string(pid) + "/task/" + std::to_string(tid) + "/stat", 2048);
     size_t rp = stat.rfind(')');
     if (rp == std::string::npos) return 0;
     std::stringstream ss(stat.substr(rp + 1));
@@ -2605,8 +2966,41 @@ struct BoostTrace {
     bool cpu_ok = false, gpu_ok = false, ra_ok = false, freeze_ok = false;
     bool dns_ok = false, wifi_ok = false, network_ok = false, restore_ok = false;
     bool renice_ok = false;
+    bool thread_affinity_ok = false;
     bool ioprio_applied = false;
     std::string ioprio_note = "not modified: class NONE rollback not reliable on kernel 4.14";
+    // Trim stats (Step 1.2)
+    int trim_attempted = 0;
+    int trim_ok = 0;
+    int trim_failed = 0;
+    bool compact_supported = false;
+    bool trim_phase_ok = false;
+    // Stune stats (Step 1.3)
+    bool stune_supported = false;
+    bool stune_applied = false;
+    bool stune_restored = false;
+    bool stune_phase_ok = false;
+    std::string stune_before_boost;
+    std::string stune_before_prefer;
+    std::string stune_applied_boost;
+    std::string stune_applied_prefer;
+    // Shield stats (Step 1.4)
+    bool shield_supported = false;
+    bool shield_restored = false;
+    bool shield_phase_ok = false;
+    int shield_groups = 0;
+    int shield_controls = 0;
+    int shield_failed = 0;
+    // IRQ stats (Step 1.5)
+    bool irq_supported = false;
+    bool irq_applied = false;
+    bool irq_restored = false;
+    bool irq_phase_ok = false;
+    int irq_count = 0;
+    std::string irq_names;
+    // Overlay trigger stats (Step 2.4)
+    bool overlay_triggered = false;
+    bool overlay_phase_ok = false;
     Snapshot before;
     Snapshot peak;
     Snapshot after;
@@ -2673,6 +3067,12 @@ static void trace_phase(const std::string& name, bool ok) {
     else if (name == "network") g_trace.network_ok = ok;
     else if (name == "restore") g_trace.restore_ok = ok;
     else if (name == "renice") g_trace.renice_ok = ok;
+    else if (name == "thread_affinity") g_trace.thread_affinity_ok = ok;
+    else if (name == "trim") g_trace.trim_phase_ok = ok;
+    else if (name == "stune") g_trace.stune_phase_ok = ok;
+    else if (name == "shield") g_trace.shield_phase_ok = ok;
+    else if (name == "irq") g_trace.irq_phase_ok = ok;
+    else if (name == "overlay") g_trace.overlay_phase_ok = ok;
 }
 
 static void trace_vibration(const VibrateResult& vr) {
@@ -2955,8 +3355,14 @@ static std::string trace_json(const BoostTrace& t) {
        << ",\"wifi\":" << trace_bool(t.wifi_ok) << ",\"network\":"
        << trace_bool(t.network_ok) << ",\"restore\":" << trace_bool(t.restore_ok)
        << "},\"renice\":" << trace_bool(t.renice_ok)
+        << ",\"thread_affinity\":" << trace_bool(t.thread_affinity_ok)
        << ",\"ioprio\":{\"applied\":" << trace_bool(t.ioprio_applied)
        << ",\"note\":\"" << json_escape(t.ioprio_note) << "\"}"
+        << ",\"trim\":{\"attempted\":" << t.trim_attempted << ",\"ok\":" << t.trim_ok << ",\"failed\":" << t.trim_failed << ",\"compact_supported\":" << trace_bool(t.compact_supported) << "}"
+        << ",\"stune\":{\"supported\":" << trace_bool(t.stune_supported) << ",\"applied\":" << trace_bool(t.stune_applied) << ",\"restored\":" << trace_bool(t.stune_restored) << ",\"before\":{\"boost\":\"" << json_escape(t.stune_before_boost) << "\",\"prefer_idle\":\"" << json_escape(t.stune_before_prefer) << "\"}" << ",\"target\":{\"boost\":\"" << json_escape(t.stune_applied_boost) << "\",\"prefer_idle\":\"" << json_escape(t.stune_applied_prefer) << "\"}}"
+        << ",\"shield\":{\"supported\":" << trace_bool(t.shield_supported) << ",\"restored\":" << trace_bool(t.shield_restored) << ",\"groups\":" << t.shield_groups << ",\"controls\":" << t.shield_controls << ",\"failed\":" << t.shield_failed << "}"
+        << ",\"irq\":{\"supported\":" << trace_bool(t.irq_supported) << ",\"applied\":" << trace_bool(t.irq_applied) << ",\"restored\":" << trace_bool(t.irq_restored) << ",\"count\":" << t.irq_count << ",\"names\":\"" << json_escape(t.irq_names) << "\"}"
+       << ",\"overlay\":{\"triggered\":" << trace_bool(t.overlay_triggered) << ",\"ok\":" << trace_bool(t.overlay_phase_ok) << "}"
        << ",\"actions\":{\"frozen\":" << t.frozen_count
        << ",\"reniced\":" << t.reniced_count
        << ",\"killed\":" << t.killed_count << "},\"duration_ms\":" << t.duration_ms;
@@ -3167,6 +3573,8 @@ static bool protected_process(const std::string& cmd, const std::string& comm) {
     };
     std::string c = lower_copy(cmd);
     std::string n = lower_copy(comm);
+    // Never freeze, renice or re-affinitize the companion overlay package.
+    if (contains(c, kOverlayPackage) || contains(n, kOverlayPackage)) return true;
     for (const char* p : names) {
         if (contains(c, p) || contains(n, p)) return true;
     }
@@ -3197,6 +3605,76 @@ static bool is_user_target(const TargetProc& t, const std::vector<std::string>& 
     return true;
 }
 
+// Returns the process identifier suitable for `am send-trim-memory` / `am compact`.
+// Takes the first token from cmdline (split by space), validates it's a safe
+// package/process name: non-empty, no leading '/', no control chars, length <= 255.
+static std::string trim_process_identifier(const TargetProc& t) {
+    if (t.cmdline.empty()) return std::string();
+    std::string first = t.cmdline;
+    size_t sp = first.find(' ');
+    if (sp != std::string::npos) first = first.substr(0, sp);
+    if (first.empty() || first[0] == '/' || first[0] == '-') return std::string();
+    if (first.size() > 255) return std::string();
+    for (char c : first) {
+        if (static_cast<unsigned char>(c) < 0x20 || c == 0x7f) return std::string();
+    }
+    return first;
+}
+
+// Capability probe for `am` / `cmd activity` commands.
+struct AmCapabilities {
+    bool have_am = false;
+    bool have_send_trim_memory = false;
+    bool have_compact = false;
+    bool probe_done = false;
+    std::string am_path;       // e.g. "/system/bin/am"
+    std::string cmd_path;      // e.g. "/system/bin/cmd"
+};
+
+static AmCapabilities probe_am_capabilities() {
+    AmCapabilities caps;
+    // Find am binary
+    const char* am_candidates[] = {"/system/bin/am", "/system/bin/cmd"};
+    for (const char* p : am_candidates) {
+        if (access(p, X_OK) == 0) {
+            std::string path(p);
+            if (path.size() >= 3 && path.substr(path.size() - 3) == "/am") caps.am_path = p;
+            else if (path.size() >= 4 && path.substr(path.size() - 4) == "/cmd") caps.cmd_path = p;
+        }
+    }
+    if (caps.am_path.empty() && caps.cmd_path.empty()) {
+        caps.probe_done = true;
+        return caps;
+    }
+    // Use a higher output limit for help probe
+    int rc = -1;
+    std::string out;
+    if (!caps.am_path.empty()) {
+        out = exec_capture({caps.am_path, "help"}, 2000, &rc, 65536);
+    } else {
+        out = exec_capture({caps.cmd_path, "activity", "help"}, 2000, &rc, 65536);
+    }
+    if (out.empty()) {
+        caps.probe_done = true;
+        return caps;
+    }
+    caps.have_am = true;
+    std::string lower = lower_copy(out);
+    if (lower.find("send-trim-memory") != std::string::npos) {
+        caps.have_send_trim_memory = true;
+    }
+    if (lower.find("compact") != std::string::npos) {
+        caps.have_compact = true;
+    }
+    caps.probe_done = true;
+    return caps;
+}
+
+static AmCapabilities& get_am_capabilities() {
+    static AmCapabilities caps = probe_am_capabilities();
+    return caps;
+}
+
 enum class PrioScope { Foreground = 0, Background = 1, All = 2 };
 
 struct ProcPriorityEntry {
@@ -3208,6 +3686,7 @@ struct ProcPriorityEntry {
     bool have_ioprio = false;
     PrioScope scope = PrioScope::Foreground;
     int retries = 0;
+    bool affinity_only = false;  // For thread-level affinity: only change affinity, not nice
 };
 
 static int ioprio_get_process(pid_t pid) {
@@ -3291,6 +3770,25 @@ static unsigned long long effective_cpu_mask(pid_t pid) {
     return ~0ULL;
 }
 
+static unsigned long long effective_cpu_mask_for_tid(pid_t tid) {
+    // First try reading cgroup directly for the TID (works on some kernels).
+    unsigned long long mask = effective_cpu_mask(tid);
+    if (mask != ~0ULL) return mask;
+
+    // Fallback: read Tgid from /proc/<tid>/status and use the process cgroup.
+    std::string status = read_text("/proc/" + std::to_string(tid) + "/status", 2048);
+    size_t pos = status.find("Tgid:\t");
+    if (pos != std::string::npos) {
+        long long tgid = strtoll(status.c_str() + pos + 6, nullptr, 10);
+        if (tgid > 0 && tgid != tid) {
+            mask = effective_cpu_mask(static_cast<pid_t>(tgid));
+            if (mask != ~0ULL) return mask;
+        }
+    }
+    // Ultimate fallback: current affinity.
+    return ~0ULL;
+}
+
 static bool nonfatal_proc_priority_errno(int err) {
     return err == ESRCH || err == EPERM || err == EINVAL;
 }
@@ -3313,7 +3811,9 @@ static bool apply_proc_priority(const ProcPriorityEntry& entry, unsigned long lo
     if (proc_starttime(entry.pid) != entry.start) return false;
     bool ok = true;
     if (affinity != 0 && !set_affinity_mask(entry.pid, affinity)) ok = false;
-    if (setpriority(PRIO_PROCESS, entry.pid, nice_value) != 0) ok = false;
+    if (!entry.affinity_only) {
+        if (setpriority(PRIO_PROCESS, entry.pid, nice_value) != 0) ok = false;
+    }
     // I/O priority is deliberately not changed: the original class is NONE
     // on most processes and kernel 4.14 rejects restoring class NONE
     // (EINVAL), so applying BE/IDLE would make full rollback impossible.
@@ -3382,7 +3882,7 @@ static bool restore_proc_priorities(PrioScope scope, std::vector<std::string>& e
         // against the achievable mask so the journal is not stuck for 30s.
         unsigned long long restore_affinity = e.affinity;
         if (e.affinity != 0) {
-            restore_affinity = achievable_affinity(e.affinity, effective_cpu_mask(e.pid));
+            restore_affinity = achievable_affinity(e.affinity, effective_cpu_mask_for_tid(e.pid));
             errno = 0;
             if (!set_affinity_mask(e.pid, restore_affinity)) {
                 int err = errno;
@@ -3597,6 +4097,15 @@ static bool write_frozen_journal(const std::vector<FrozenEntry>& entries) {
     return write_atomic(g_paths.state + "/frozen.tsv", os.str());
 }
 
+static bool write_stune_journal(const std::vector<StuneNode>& nodes) {
+    std::ostringstream os;
+    for (const auto& n : nodes) {
+        if (n.w_boost) os << n.boost_path << '\t' << n.boost_value << '\n';
+        if (n.w_prefer_idle) os << n.prefer_idle_path << '\t' << n.prefer_idle_value << '\n';
+    }
+    return os.str().empty() || write_atomic(g_paths.state + "/stune.tsv", os.str());
+}
+
 static bool write_boot_marker() {
     std::string bid = read_boot_id();
     return !bid.empty() && write_atomic(g_paths.state + "/boot_id", bid + "\n");
@@ -3751,6 +4260,118 @@ static bool restore_frozen_journal(std::vector<std::string>& errors) {
     return ok;
 }
 
+static bool restore_stune_journal(std::vector<std::string>& errors) {
+    std::string path = g_paths.state + "/stune.tsv";
+    if (!exists(path)) return true;
+    std::ifstream in(path);
+    std::string line;
+    std::ostringstream remaining;
+    bool ok = true;
+    while (std::getline(in, line)) {
+        if (line.empty()) continue;
+        std::vector<std::string> f;
+        std::stringstream ss(line);
+        std::string fld;
+        while (std::getline(ss, fld, '\t')) f.push_back(fld);
+        if (f.size() < 2) {
+            ok = false;
+            remaining << line << '\n';
+            errors.push_back("malformed stune journal row preserved: " + line);
+            continue;
+        }
+        if (!write_sys_checked(f[0], f[1], &errors)) {
+            ok = false;
+            remaining << line << '\n';
+        }
+    }
+    if (ok) return remove_file_checked(path);
+    if (!write_atomic(path, remaining.str())) return false;
+    return ok;
+}
+
+static bool restore_shield_journal(std::vector<std::string>& errors) {
+    std::string path = g_paths.state + "/shield.tsv";
+    if (!exists(path)) return true;
+    std::ifstream in(path);
+    std::string line;
+    std::ostringstream remaining;
+    bool ok = true;
+    while (std::getline(in, line)) {
+        if (line.empty()) continue;
+        std::vector<std::string> f;
+        std::stringstream ss(line);
+        std::string fld;
+        while (std::getline(ss, fld, '\t')) f.push_back(fld);
+        if (f.size() < 2) {
+            ok = false;
+            remaining << line << '\n';
+            errors.push_back("malformed shield journal row preserved: " + line);
+            continue;
+        }
+        if (!write_sys_checked(f[0], f[1], &errors)) {
+            ok = false;
+            remaining << line << '\n';
+        }
+    }
+    if (ok) return remove_file_checked(path);
+    if (!write_atomic(path, remaining.str())) return false;
+    return ok;
+}
+
+static bool restore_irq_journal(std::vector<std::string>& errors) {
+    std::string path = g_paths.state + "/irq.tsv";
+    if (!exists(path)) return true;
+    std::ifstream in(path);
+    std::string line;
+    std::ostringstream remaining;
+    bool ok = true;
+    auto valid_path = [&](const std::string& p) {
+        bool prefix_ok = starts_with(p, "/proc/irq/");
+        if (!prefix_ok && !g_paths.state.empty()) {
+            std::string base = g_paths.state;
+            if (base.back() != '/') base += '/';
+            prefix_ok = starts_with(p, base);
+        }
+        return prefix_ok && contains(p, "/smp_affinity") && !contains(p, "..");
+    };
+    while (std::getline(in, line)) {
+        if (line.empty()) continue;
+        std::vector<std::string> f;
+        std::stringstream ss(line);
+        std::string fld;
+        while (std::getline(ss, fld, '\t')) f.push_back(fld);
+        if (f.size() < 2 || !valid_path(f[0])) {
+            ok = false;
+            remaining << line << '\n';
+            errors.push_back("malformed irq journal row preserved: " + line);
+            continue;
+        }
+        bool row_ok = true;
+        unsigned long long want = parse_irq_hex_mask(f[1]);
+        std::string current = trim(read_text(f[0], 64));
+        if (parse_irq_hex_mask(current) != want) {
+            if (!write_sys(f[0], f[1])) {
+                errors.push_back("cannot restore irq " + f[0] + " <- " + f[1] + ": " +
+                                 strerror(errno));
+                row_ok = false;
+            } else {
+                std::string readback = trim(read_text(f[0], 64));
+                if (parse_irq_hex_mask(readback) != want) {
+                    errors.push_back("irq readback mismatch for " + f[0]);
+                    row_ok = false;
+                }
+            }
+        }
+        if (!row_ok) {
+            ok = false;
+            remaining << line << '\n';
+        }
+    }
+    if (ok) return remove_file_checked(path);
+    if (!write_atomic(path, remaining.str())) return false;
+    return ok;
+}
+
 static bool wifi_power_save(bool enable_off);
 static std::string wifi_read_state_for(const std::string& iface);
 static bool wifi_write_state_for(const std::string& iface, bool off);
@@ -3765,7 +4386,8 @@ static bool restore_all() {
     if (!saved.empty() && !current.empty() && saved != current) {
         LOGW("restore", "boot id changed; sysfs values were reset by reboot, clearing journal");
         static const char* files[] = {"cpu.tsv", "gpu.tsv", "read_ahead.tsv", "frozen.tsv",
-                                      "proc_prio.tsv", "wifi.tsv", "boot_id"};
+                                      "proc_prio.tsv", "wifi.tsv", "stune.tsv", "shield.tsv",
+                                      "irq.tsv", "boot_id"};
         for (const char* f : files) unlink((g_paths.state + "/" + f).c_str());
         g_restore_attempts.clear();
         return true;
@@ -3780,8 +4402,21 @@ static bool restore_all() {
         int attempt = ++g_restore_attempts[name];
         LOGW("restore", "%s restore failed (attempt %d); journal kept", name, attempt);
     };
-    bool r = restore_frozen_journal(errors);
+    bool r = false;
+    // schedtune restore MUST run before frozen thaw (per spec)
+    r = restore_stune_journal(errors);
+    track("stune", r);
+    ok = r && ok;
+    // IRQ affinity restore MUST run before frozen thaw (per spec)
+    r = restore_irq_journal(errors);
+    track("irq", r);
+    ok = r && ok;
+    r = restore_frozen_journal(errors);
     track("frozen", r);
+    ok = r && ok;
+    // shield restore runs after frozen thaw (per spec)
+    r = restore_shield_journal(errors);
+    track("shield", r);
     ok = r && ok;
     r = restore_proc_priorities(PrioScope::All, errors);
     track("proc_prio", r);
@@ -4366,7 +5001,36 @@ static bool freeze_user_processes(const Config& cfg, const std::vector<TargetPro
         LOGW("freeze", "cgroup freezer unsupported; full boost continues without freeze");
         return false;
     }
+
+    // Only probe am capabilities if trim or compact is enabled
+    AmCapabilities caps;
+    if (cfg.enable_trim_before_freeze || cfg.enable_compact) {
+        caps = get_am_capabilities();
+    }
+
+    // If trim is required but am/send-trim-memory is unavailable, don't freeze anything
+    if (cfg.enable_trim_before_freeze && (!caps.have_am || !caps.have_send_trim_memory)) {
+        LOGW("trim", "enable_trim_before_freeze=true but am/send-trim-memory unavailable, aborting freeze for all targets");
+        return false;
+    }
+    if (cfg.enable_compact && caps.have_am && !caps.have_compact) {
+        LOGW("trim", "compact not supported by am, compact disabled for this boost");
+    }
+
+    int64_t trim_budget_start = now_ms();
+    int64_t trim_budget_ms = cfg.trim_total_budget_ms;
+
     for (const auto& t : targets) {
+        // Check total trim budget
+        if (cfg.enable_trim_before_freeze && caps.have_am && caps.have_send_trim_memory) {
+            int64_t elapsed = now_ms() - trim_budget_start;
+            if (elapsed >= trim_budget_ms) {
+                LOGW("trim", "total trim budget %lld ms exhausted after %lld ms, skipping remaining targets",
+                     static_cast<long long>(trim_budget_ms), static_cast<long long>(elapsed));
+                break;
+            }
+        }
+
         std::string why;
         if (!freeze_target_still_valid(t, cfg, whitelist, top_pid, top_uid, why)) {
             LOGW("freeze", "skip pid %d (%s): %s", t.pid, t.comm.c_str(), why.c_str());
@@ -4383,6 +5047,103 @@ static bool freeze_user_processes(const Config& cfg, const std::vector<TargetPro
                  t.pid, t.comm.c_str());
             continue;
         }
+
+        // Trim before freeze (if enabled and supported)
+        bool do_trim = cfg.enable_trim_before_freeze && caps.have_am && caps.have_send_trim_memory;
+        bool trim_ok = false;
+        std::string proc_id;
+        if (do_trim) {
+            proc_id = trim_process_identifier(t);
+            if (proc_id.empty()) {
+                LOGW("trim", "skip pid %d (%s): invalid process identifier", t.pid, t.comm.c_str());
+            } else {
+                int64_t trim_start = now_ms();
+                int rc = -1;
+                std::string out;
+                if (!caps.am_path.empty()) {
+                    out = exec_capture({caps.am_path, "send-trim-memory", proc_id, "COMPLETE"}, cfg.trim_timeout_ms, &rc);
+                } else {
+                    out = exec_capture({caps.cmd_path, "activity", "send-trim-memory", proc_id, "COMPLETE"}, cfg.trim_timeout_ms, &rc);
+                }
+                int64_t trim_dur = now_ms() - trim_start;
+                if (g_trace_open) {
+                    std::lock_guard<std::mutex> lk(g_status_mu);
+                    g_trace.trim_attempted++;
+                }
+                bool success = (rc == 0);
+                if (success) {
+                    std::string lower = lower_copy(out);
+                    if (lower.find("unknown error") != std::string::npos ||
+                        lower.find("error:") != std::string::npos ||
+                        lower.find("unknown process") != std::string::npos ||
+                        lower.find("could not find") != std::string::npos) {
+                        success = false;
+                    }
+                }
+                if (success) {
+                    trim_ok = true;
+                    if (g_trace_open) {
+                        std::lock_guard<std::mutex> lk(g_status_mu);
+                        g_trace.trim_ok++;
+                    }
+                    LOGI("trim", "pid=%d proc=%s rc=%d dur_ms=%lld", t.pid, proc_id.c_str(), rc, static_cast<long long>(trim_dur));
+                } else {
+                    if (g_trace_open) {
+                        std::lock_guard<std::mutex> lk(g_status_mu);
+                        g_trace.trim_failed++;
+                    }
+                    std::string out_short = out.size() > 200 ? out.substr(0, 200) : out;
+                    LOGW("trim", "pid=%d proc=%s failed rc=%d out=%s dur_ms=%lld, skipping freeze",
+                         t.pid, proc_id.c_str(), rc, out_short.c_str(), static_cast<long long>(trim_dur));
+                }
+            }
+        }
+
+        // If trim was required but failed, skip freeze for this PID
+        if (do_trim && !trim_ok) {
+            continue;
+        }
+
+        // Compact (if enabled and supported)
+        bool do_compact = cfg.enable_compact && caps.have_am && caps.have_compact && trim_ok;
+        if (do_compact) {
+            int rc = -1;
+            std::string out;
+            std::string pid_str = std::to_string(t.pid);
+            if (!caps.am_path.empty()) {
+                out = exec_capture({caps.am_path, "compact", "full", pid_str}, cfg.trim_timeout_ms, &rc);
+            } else {
+                out = exec_capture({caps.cmd_path, "activity", "compact", "full", pid_str}, cfg.trim_timeout_ms, &rc);
+            }
+            if (rc != 0) {
+                std::string out_short2 = out.size() > 200 ? out.substr(0, 200) : out;
+                LOGW("trim", "compact pid=%d failed rc=%d out=%s", t.pid, rc, out_short2.c_str());
+            } else {
+                LOGI("trim", "compact pid=%d ok", t.pid);
+            }
+        }
+        if (do_compact || trim_ok) {
+            if (g_trace_open) {
+                std::lock_guard<std::mutex> lk(g_status_mu);
+                g_trace.compact_supported = caps.have_compact;
+            }
+        }
+
+        // Re-validate target after trim/compact (PID may have been reused or process changed)
+        if (do_trim) {
+            std::string why2;
+            if (!freeze_target_still_valid(t, cfg, whitelist, top_pid, top_uid, why2)) {
+                LOGW("freeze", "skip pid %d (%s) after trim: %s", t.pid, t.comm.c_str(), why2.c_str());
+                continue;
+            }
+            unsigned long long st2 = proc_starttime(t.pid);
+            if (st2 == 0 || st2 != t.start) {
+                LOGW("freeze", "skip pid %d (%s): starttime changed after trim",
+                     t.pid, t.comm.c_str());
+                continue;
+            }
+        }
+
         // Journal first: a crash between this write and the freezer write
         // leaves a harmless no-op entry for startup recovery.
         FrozenEntry e;
@@ -4432,14 +5193,21 @@ static bool freeze_user_processes(const Config& cfg, const std::vector<TargetPro
     return true;
 }
 
+static constexpr int kThawStaggerMs = 50;
+
 static bool thaw_all(std::vector<FrozenEntry>& frozen, int attempts = 3) {
     for (int attempt = 0; attempt < attempts; ++attempt) {
         std::vector<FrozenEntry> remaining;
-        for (const auto& e : frozen) {
+        for (size_t i = 0; i < frozen.size(); ++i) {
+            const auto& e = frozen[i];
             std::vector<std::string> errors;
             if (!thaw_entry(e, &errors)) {
                 remaining.push_back(e);
                 for (const auto& err : errors) LOGW("freeze", "%s", err.c_str());
+            }
+            // Staggered thaw: sleep 50ms between each thaw (except the last in this attempt)
+            if (i + 1 < frozen.size()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(kThawStaggerMs));
             }
         }
         frozen = remaining;
@@ -4457,6 +5225,298 @@ static bool thaw_all(std::vector<FrozenEntry>& frozen, int attempts = 3) {
     }
     LOGW("freeze", "%zu process(es) still frozen after retries", frozen.size());
     return false;
+}
+
+// ============================================================
+// Shared cgroup Shield (Step 1.4)
+// ============================================================
+
+struct ShieldEntry {
+    std::string path;          // Path to the control file (e.g., /dev/cpuctl/background/cpu.shares)
+    std::string orig_value;    // Original value for restore
+    std::string target_value;  // Target value to apply
+    std::string kind;          // "cpu.shares", "cpu.weight", "blkio.weight", "io.weight", "blkio.bfq.weight"
+    std::string group;         // cgroup path this entry belongs to
+};
+
+
+// Lower the share/weight value for a control file. Returns true if value was changed.
+static bool shield_lower_value(const std::string& kind, long long current, long long& target) {
+    if (kind == "cpu.shares") {
+        // Range >= 2, default 1024. Lower to 128 if current > 128.
+        if (current > 128) {
+            target = 128;
+            return true;
+        }
+    } else if (kind == "cpu.weight") {
+        // Range 1..10000, default 100. Lower to 20 if current > 20.
+        if (current > 20) {
+            target = 20;
+            return true;
+        }
+    } else if (kind == "blkio.weight") {
+        // Range 10..1000, default 500. Lower to 100 if current > 100.
+        if (current > 100) {
+            target = 100;
+            return true;
+        }
+    } else if (kind == "blkio.bfq.weight") {
+        // Range 1..1000, default 100. Lower to 10 if current > 10.
+        if (current > 10) {
+            target = 10;
+            return true;
+        }
+    } else if (kind == "io.weight") {
+        // Range 1..10000, default 100. Lower to 10 if current > 10.
+        if (current > 10) {
+            target = 10;
+            return true;
+        }
+    }
+    return false;
+}
+
+// Check if all PIDs in a cgroup are valid targets (present in targets list and pass validation).
+// Returns true if group is valid for shield (all PIDs are valid targets), false otherwise.
+static bool cgroup_all_pids_are_valid_targets(const std::string& procs_path,
+                                               const std::vector<TargetProc>& targets,
+                                               const Config& cfg,
+                                               const std::vector<std::string>& whitelist,
+                                               pid_t top_pid, long top_uid) {
+    std::string procs = trim(read_text(procs_path, 8192));
+    if (procs.empty()) return false; // Empty group = invalid
+
+    // Build a map for quick lookup: pid -> TargetProc
+    std::map<pid_t, const TargetProc*> target_map;
+    for (const auto& t : targets) {
+        target_map[t.pid] = &t;
+    }
+
+    std::istringstream ss(procs);
+    std::string pid_str;
+    int pid_count = 0;
+    while (ss >> pid_str) {
+        pid_t pid = static_cast<pid_t>(atoi(pid_str.c_str()));
+        if (pid <= 0) continue;
+        pid_count++;
+
+        auto it = target_map.find(pid);
+        if (it == target_map.end()) {
+            LOGD("shield", "group PID %d not in targets, skipping group", pid);
+            return false;
+        }
+
+        const TargetProc* t = it->second;
+
+        // Verify starttime matches (protects against PID reuse)
+        unsigned long long st = proc_starttime(pid);
+        if (st == 0 || st != t->start) {
+            LOGD("shield", "group PID %d starttime mismatch, skipping group", pid);
+            return false;
+        }
+
+        // Re-validate target (similar to freeze_target_still_valid)
+        std::string why;
+        if (!freeze_target_still_valid(*t, cfg, whitelist, top_pid, top_uid, why)) {
+            LOGD("shield", "group PID %d invalid: %s, skipping group", pid, why.c_str());
+            return false;
+        }
+    }
+
+    if (pid_count <= 1) return false; // Not a shared group
+    return true;
+}
+
+// Apply shared cgroup shield: reduce CPU/I/O shares for shared background cgroups.
+// Three-phase: 1) collect entries, 2) journal, 3) apply.
+static bool apply_shared_cgroup_shield(const Config& cfg, const std::vector<TargetProc>& targets,
+                                       const std::vector<std::string>& whitelist, pid_t top_pid,
+                                       long top_uid, std::vector<ShieldEntry>& shield_entries,
+                                       std::vector<std::string>& errors) {
+    if (!cfg.enable_shield) return true;
+    if (!cfg.enable_freeze) return true; // Shield only runs when freeze is enabled
+    if (targets.empty()) return true;    // No targets = nothing to shield
+
+    std::string v2root = cgroup_root();
+    std::string v1_cpu_root = "";  // cpu controller v1 mountpoint (e.g., /dev/cpuctl)
+    std::string v1_blkio_root = ""; // blkio controller v1 mountpoint (e.g., /dev/blkio)
+
+    // Find v1 cpu and blkio mountpoints from /proc/mounts
+    std::ifstream min("/proc/mounts");
+    std::string line;
+    while (std::getline(min, line)) {
+        std::vector<std::string> f;
+        std::stringstream ss(line);
+        std::string tok;
+        while (ss >> tok) f.push_back(tok);
+        if (f.size() < 3) continue;
+        std::string fstype = f[2];
+        std::string mp = f[1];
+        if (fstype == "cpu" && v1_cpu_root.empty()) v1_cpu_root = mp;
+        if (fstype == "blkio" && v1_blkio_root.empty()) v1_blkio_root = mp;
+    }
+
+    // Collect candidate cgroup paths from all targets
+    std::set<std::string> candidate_groups; // deduplicated
+    for (const auto& t : targets) {
+        std::ifstream in("/proc/" + std::to_string(t.pid) + "/cgroup");
+        std::string cline;
+        while (std::getline(in, cline)) {
+            // cgroup v2: "0::<rel>"
+            if (starts_with(cline, "0::") && !v2root.empty()) {
+                std::string rel = cline.substr(3);
+                if (rel.empty() || rel == "/") continue;
+                // Skip protected groups by path
+                if (contains(rel, "top-app") || contains(rel, "/system") ||
+                    contains(rel, "system-background") || contains(rel, "foreground") ||
+                    contains(rel, "ime") || contains(rel, "launcher")) continue;
+                std::string cg = v2root;
+                if (cg.back() != '/' && rel[0] != '/') cg += '/';
+                cg += rel;
+                candidate_groups.insert(cg);
+            }
+            // cgroup v1 cpu
+            size_t c1 = cline.find(":cpu:");
+            if (c1 != std::string::npos && !v1_cpu_root.empty()) {
+                std::string rel = cline.substr(c1 + 5);
+                if (rel.empty() || rel == "/") continue; // Skip root - would throttle everything
+                std::string cg = v1_cpu_root;
+                if (cg.back() != '/' && rel[0] != '/') cg += '/';
+                cg += rel;
+                candidate_groups.insert(cg);
+            }
+            // cgroup v1 blkio
+            size_t c2 = cline.find(":blkio:");
+            if (c2 != std::string::npos && !v1_blkio_root.empty()) {
+                std::string rel = cline.substr(c2 + 7);
+                if (rel.empty() || rel == "/") continue; // Skip root
+                std::string cg = v1_blkio_root;
+                if (cg.back() != '/' && rel[0] != '/') cg += '/';
+                cg += rel;
+                candidate_groups.insert(cg);
+            }
+        }
+    }
+
+    // ============================================================
+    // PHASE 1: Collect entries (no writes)
+    // ============================================================
+    std::vector<ShieldEntry> pending_entries;
+
+    for (const auto& cg : candidate_groups) {
+        std::string procs_path = cg + "/cgroup.procs";
+        std::string procs = trim(read_text(procs_path, 8192));
+        if (procs.empty()) {
+            LOGD("shield", "group %s has no tasks, skipping", cg.c_str());
+            continue;
+        }
+
+        // Count PIDs in group
+        std::istringstream ss(procs);
+        std::string pid_str;
+        int pid_count = 0;
+        while (ss >> pid_str) pid_count++;
+        if (pid_count <= 1) {
+            // Not a shared group (or empty), skip
+            LOGD("shield", "group %s has %d PID(s), not shared, skipping", cg.c_str(), pid_count);
+            continue;
+        }
+
+        // Validate: ALL PIDs in group must be valid targets
+        if (!cgroup_all_pids_are_valid_targets(procs_path, targets, cfg, whitelist, top_pid, top_uid)) {
+            LOGD("shield", "group %s contains invalid PID(s), skipping", cg.c_str());
+            continue;
+        }
+
+        // This is a shared background group - collect controls to shield
+        bool group_has_controls = false;
+
+        // Helper lambda to check and collect a control
+        auto collect_control = [&](const std::string& path, const std::string& kind) -> bool {
+            if (!exists(path) || !readable(path)) return false;
+            long long current = read_int_or(path, -1);
+            if (current < 0) return false;
+            long long target = 0;
+            if (!shield_lower_value(kind, current, target)) return false;
+            if (!writable(path)) return false;
+
+            ShieldEntry e;
+            e.path = path;
+            e.orig_value = std::to_string(current);
+            e.target_value = std::to_string(target);
+            e.kind = kind;
+            e.group = cg; // Use cg from outer scope
+            pending_entries.push_back(e);
+            return true;
+        };
+
+        // CPU v2: cpu.weight
+        std::string cpu_weight_path = cg + "/cpu.weight";
+        if (collect_control(cpu_weight_path, "cpu.weight")) group_has_controls = true;
+
+        // CPU v1: cpu.shares
+        std::string cpu_shares_path = cg + "/cpu.shares";
+        if (collect_control(cpu_shares_path, "cpu.shares")) group_has_controls = true;
+
+        // I/O v2: io.weight
+        std::string io_weight_path = cg + "/io.weight";
+        if (collect_control(io_weight_path, "io.weight")) group_has_controls = true;
+
+        // I/O v1: blkio.weight
+        std::string blkio_weight_path = cg + "/blkio.weight";
+        if (collect_control(blkio_weight_path, "blkio.weight")) group_has_controls = true;
+
+        // I/O v1: blkio.bfq.weight (if BFQ scheduler)
+        std::string bfq_weight_path = cg + "/blkio.bfq.weight";
+        if (collect_control(bfq_weight_path, "blkio.bfq.weight")) group_has_controls = true;
+
+        if (!group_has_controls) {
+            // No writable controls found for this group - capability absent
+            LOGW("shield", "CPU/I/O share controls unsupported for %s", cg.c_str());
+        }
+    }
+
+    // ============================================================
+    // PHASE 2: Write journal (atomically)
+    // ============================================================
+    if (!pending_entries.empty()) {
+        std::ostringstream os;
+        for (const auto& e : pending_entries) {
+            os << e.path << '\t' << e.orig_value << '\n';
+        }
+        if (!write_atomic(g_paths.state + "/shield.tsv", os.str())) {
+            errors.push_back("cannot persist shield journal");
+            return false;
+        }
+    }
+
+    // ============================================================
+    // PHASE 3: Apply entries
+    // ============================================================
+    std::set<std::string> applied_groups;
+    for (const auto& e : pending_entries) {
+        if (write_sys_checked(e.path, e.target_value, &errors)) {
+            applied_groups.insert(e.group);
+            if (g_trace_open) {
+                std::lock_guard<std::mutex> lk(g_status_mu);
+                g_trace.shield_controls++;
+            }
+            shield_entries.push_back(e); // Add to output for caller
+        } else {
+            if (g_trace_open) {
+                std::lock_guard<std::mutex> lk(g_status_mu);
+                g_trace.shield_failed++;
+            }
+        }
+    }
+
+    if (g_trace_open) {
+        std::lock_guard<std::mutex> lk(g_status_mu);
+        g_trace.shield_groups = static_cast<int>(applied_groups.size());
+        g_trace.shield_supported = (g_trace.shield_controls > 0);
+    }
+
+    return true;
 }
 
 static bool display_guard_lost(bool force) {
@@ -4496,6 +5556,21 @@ static void full_boost(const std::string& reason, const Config& cfg, bool force 
     pid_t top_pid = fg.pid;
     long top_uid = fg.uid;
 
+    // Companion overlay + vibration start first (same T0); both are short and
+    // never wait for priority/hardware work or for the APK animation to finish.
+    bool overlay_ok = spawn_overlay_trigger(cfg);
+    {
+        std::lock_guard<std::mutex> lk(g_status_mu);
+        if (g_trace_open) {
+            g_trace.overlay_triggered = cfg.enable_overlay_trigger && overlay_ok;
+        }
+    }
+    trace_phase("overlay", overlay_ok);
+    if (cfg.enable_overlay_trigger && !overlay_ok) {
+        LOGW("boost", "overlay trigger failed; full boost continues");
+    }
+    trace_vibration(vibrate(cfg.vibrate_ms));
+
     // Snapshot every process before changing any priority. A single TSV keeps
     // foreground and background recovery atomic across SIGKILL/restart.
     std::vector<ProcPriorityEntry> proc_entries;
@@ -4513,7 +5588,6 @@ static void full_boost(const std::string& reason, const Config& cfg, bool force 
         errors.push_back("cannot persist process priority journal");
     }
 
-    trace_vibration(vibrate(cfg.vibrate_ms));
     bool dns_ok = dns_flush();
     bool wifi_boosted = wifi_power_save(true);
     trace_phase("dns", dns_ok);
@@ -4534,6 +5608,183 @@ static void full_boost(const std::string& reason, const Config& cfg, bool force 
         }
     }
 
+    // Thread-Level UX Affinity (Step 1.1)
+    int thread_affinity_applied = 0;
+    if (cfg.enable_thread_affinity && proc_journaled && have_fg_entry) {
+        std::vector<ProcPriorityEntry> thread_entries;
+
+        // 1a) Active app UI threads: RenderThread, hwuiTask* (main thread already in fg_entry)
+        DIR* task_dir = opendir(("/proc/" + std::to_string(top_pid) + "/task").c_str());
+        if (task_dir) {
+            struct dirent* de;
+            while ((de = readdir(task_dir)) != nullptr) {
+                const char* n = de->d_name;
+                if (n[0] < '0' || n[0] > '9') continue;
+                pid_t tid = static_cast<pid_t>(atoi(n));
+                if (tid == top_pid) continue;  // Main thread already snapshotted
+                std::string comm = trim(read_text("/proc/" + std::to_string(top_pid) + "/task/" + n + "/comm", 64));
+                if (!is_ui_thread_comm(comm)) continue;
+                unsigned long long start = proc_task_starttime(top_pid, tid);
+                if (start == 0) {
+                    LOGW("affinity", "skip tid %d (%s): starttime unavailable", tid, comm.c_str());
+                    continue;
+                }
+                cpu_set_t set;
+                CPU_ZERO(&set);
+                if (sched_getaffinity(tid, sizeof(set), &set) != 0) {
+                    LOGW("affinity", "skip tid %d (%s): sched_getaffinity failed", tid, comm.c_str());
+                    continue;
+                }
+                unsigned long long mask = 0;
+                for (int cpu = 0; cpu < 64; ++cpu) {
+                    if (CPU_ISSET(cpu, &set)) mask |= (1ULL << cpu);
+                }
+                errno = 0;
+                int old_nice = getpriority(PRIO_PROCESS, tid);
+                if (old_nice == -1 && errno != 0) {
+                    LOGW("affinity", "skip tid %d (%s): getpriority failed", tid, comm.c_str());
+                    continue;
+                }
+                ProcPriorityEntry e;
+                e.pid = tid;
+                e.start = start;
+                e.affinity = mask;
+                e.nice = old_nice;
+                e.ioprio = -1;
+                e.have_ioprio = false;
+                e.scope = PrioScope::Foreground;
+                e.affinity_only = true;  // Only change affinity, not nice
+                thread_entries.push_back(e);
+                LOGI("affinity", "collected app thread tid=%d comm=%s mask=%s", tid, comm.c_str(), mask_to_string(mask).c_str());
+            }
+            closedir(task_dir);
+        } else {
+            LOGW("affinity", "cannot open /proc/%d/task", top_pid);
+        }
+
+        // 1b) surfaceflinger main thread only
+        pid_t sf_pid = find_process_by_comm("surfaceflinger");
+        if (sf_pid > 0) {
+            std::string comm = read_comm(sf_pid);
+            if (is_surfaceflinger_main_comm(comm)) {
+                unsigned long long start = proc_starttime(sf_pid);
+                if (start > 0) {
+                    cpu_set_t set;
+                    CPU_ZERO(&set);
+                    if (sched_getaffinity(sf_pid, sizeof(set), &set) == 0) {
+                        unsigned long long mask = 0;
+                        for (int cpu = 0; cpu < 64; ++cpu) {
+                            if (CPU_ISSET(cpu, &set)) mask |= (1ULL << cpu);
+                        }
+                        errno = 0;
+                        int old_nice = getpriority(PRIO_PROCESS, sf_pid);
+                        if (old_nice == -1 && errno != 0) {
+                            LOGW("affinity", "skip surfaceflinger tid %d: getpriority failed", sf_pid);
+                        } else {
+                            ProcPriorityEntry e;
+                            e.pid = sf_pid;
+                            e.start = start;
+                            e.affinity = mask;
+                            e.nice = old_nice;
+                            e.ioprio = -1;
+                            e.have_ioprio = false;
+                            e.scope = PrioScope::Foreground;
+                            e.affinity_only = true;
+                            thread_entries.push_back(e);
+                            LOGI("affinity", "collected surfaceflinger main tid=%d mask=%s", sf_pid, mask_to_string(mask).c_str());
+                        }
+                    }
+                }
+            }
+        } else {
+            LOGI("affinity", "surfaceflinger process not found");
+        }
+
+        // 1c) system_server InputDispatcher thread only
+        pid_t ss_pid = find_process_by_comm("system_server");
+        if (ss_pid > 0) {
+            DIR* ss_task_dir = opendir(("/proc/" + std::to_string(ss_pid) + "/task").c_str());
+            if (ss_task_dir) {
+                struct dirent* de;
+                bool found = false;
+                while ((de = readdir(ss_task_dir)) != nullptr && !found) {
+                    const char* n = de->d_name;
+                    if (n[0] < '0' || n[0] > '9') continue;
+                    pid_t tid = static_cast<pid_t>(atoi(n));
+                    std::string comm = trim(read_text("/proc/" + std::to_string(ss_pid) + "/task/" + n + "/comm", 64));
+                    if (!is_input_dispatcher_comm(comm)) continue;
+                    unsigned long long start = proc_task_starttime(ss_pid, tid);
+                    if (start == 0) {
+                        LOGW("affinity", "skip tid %d (%s): starttime unavailable", tid, comm.c_str());
+                        continue;
+                    }
+                    cpu_set_t set;
+                    CPU_ZERO(&set);
+                    if (sched_getaffinity(tid, sizeof(set), &set) != 0) {
+                        LOGW("affinity", "skip tid %d (%s): sched_getaffinity failed", tid, comm.c_str());
+                        continue;
+                    }
+                    unsigned long long mask = 0;
+                    for (int cpu = 0; cpu < 64; ++cpu) {
+                        if (CPU_ISSET(cpu, &set)) mask |= (1ULL << cpu);
+                    }
+                    errno = 0;
+                    int old_nice = getpriority(PRIO_PROCESS, tid);
+                    if (old_nice == -1 && errno != 0) {
+                        LOGW("affinity", "skip tid %d (%s): getpriority failed", tid, comm.c_str());
+                        continue;
+                    }
+                    ProcPriorityEntry e;
+                    e.pid = tid;
+                    e.start = start;
+                    e.affinity = mask;
+                    e.nice = old_nice;
+                    e.ioprio = -1;
+                    e.have_ioprio = false;
+                    e.scope = PrioScope::Foreground;
+                    e.affinity_only = true;
+                    thread_entries.push_back(e);
+                    LOGI("affinity", "collected system_server InputDispatcher tid=%d mask=%s", tid, mask_to_string(mask).c_str());
+                    found = true;
+                }
+                closedir(ss_task_dir);
+                if (!found) LOGI("affinity", "InputDispatcher thread not found in system_server");
+            }
+        } else {
+            LOGI("affinity", "system_server process not found");
+        }
+
+        // Snapshot and journal thread entries
+        if (!thread_entries.empty()) {
+            for (const auto& e : thread_entries) proc_entries.push_back(e);
+            if (!write_proc_journal(proc_entries)) {
+                errors.push_back("cannot persist thread affinity journal");
+            } else {
+                // Apply thread affinity (big cores only)
+                unsigned long long big_mask = g_hw.cpu.big_mask;
+                for (const auto& e : thread_entries) {
+                    if (proc_starttime(e.pid) != e.start) {
+                        LOGW("affinity", "skip apply tid %d: starttime changed", e.pid);
+                        continue;
+                    }
+                    unsigned long long effective = effective_cpu_mask_for_tid(e.pid);
+                    unsigned long long big = e.affinity & effective & big_mask;
+                    if (big == 0) {
+                        LOGW("affinity", "skip tid %d: no big cores in effective mask", e.pid);
+                        continue;
+                    }
+                    if (apply_proc_priority(e, big, e.nice)) {  // nice unchanged due to affinity_only
+                        thread_affinity_applied++;
+                        LOGI("affinity", "applied big mask=%s to tid %d", mask_to_string(big).c_str(), e.pid);
+                    } else {
+                        errors.push_back("thread affinity apply failed for tid " + std::to_string(e.pid));
+                    }
+                }
+            }
+        }
+    }
+
+    trace_phase("thread_affinity", thread_affinity_applied > 0);
     trace_phase("renice", reniced > 0);
     bool cpu_ok = apply_cpu_boost(cfg, errors);
     bool gpu_ok = apply_gpu_boost(cfg, errors);
@@ -4546,11 +5797,196 @@ static void full_boost(const std::string& reason, const Config& cfg, bool force 
         errors.push_back("no hardware boost action succeeded");
     }
 
+    // Stune (schedtune) boost (Step 1.3) - apply before freeze
+    bool stune_ok = false;
+    bool stune_applied = false;
+    if (cfg.enable_schedtune && !g_hw.stune.empty()) {
+        // Refresh values from filesystem to capture current state (not stale from daemon start)
+        if (!refresh_stune_values(g_hw.stune)) {
+            LOGW("stune", "no writable stune nodes after refresh, skipping schedtune boost");
+        } else if (write_stune_journal(g_hw.stune)) {
+            std::string boost_val = std::to_string(cfg.schedtune_boost);
+            for (auto& node : g_hw.stune) {
+                if (node.w_boost) {
+                    if (g_trace_open) {
+                        std::lock_guard<std::mutex> lk(g_status_mu);
+                        g_trace.stune_before_boost = node.boost_value;
+                        g_trace.stune_applied_boost = boost_val;
+                    }
+                    if (write_sys_checked(node.boost_path, boost_val, &errors)) {
+                        stune_applied = true;
+                    } else {
+                        errors.push_back("stune boost apply failed for " + node.boost_path);
+                    }
+                }
+                if (node.w_prefer_idle) {
+                    if (g_trace_open) {
+                        std::lock_guard<std::mutex> lk(g_status_mu);
+                        g_trace.stune_before_prefer = node.prefer_idle_value;
+                        g_trace.stune_applied_prefer = "1";
+                    }
+                    if (write_sys_checked(node.prefer_idle_path, "1", &errors)) {
+                        stune_applied = true;
+                    } else {
+                        errors.push_back("stune prefer_idle apply failed for " + node.prefer_idle_path);
+                    }
+                }
+            }
+            if (g_trace_open) {
+                std::lock_guard<std::mutex> lk(g_status_mu);
+                g_trace.stune_supported = true;
+                g_trace.stune_applied = stune_applied;
+            }
+            stune_ok = stune_applied;
+        } else {
+            errors.push_back("cannot persist stune journal");
+        }
+    }
+    trace_phase("stune", stune_ok);
+
+    // Touch/Display IRQ Affinity (Step 1.5) - apply strictly before freeze
+    bool irq_ok = true;
+    if (!cfg.enable_irq_affinity) {
+        if (g_trace_open) {
+            std::lock_guard<std::mutex> lk(g_status_mu);
+            g_trace.irq_supported = false;
+            g_trace.irq_applied = false;
+        }
+    } else {
+        std::string interrupts = read_text("/proc/interrupts", 65536);
+        if (interrupts.empty()) {
+            LOGW("irq", "cannot read /proc/interrupts; skipping irq affinity");
+        } else {
+            unsigned long long online_mask =
+                parse_cpu_mask(trim(read_text("/sys/devices/system/cpu/online", 128)));
+            unsigned long long default_mask =
+                parse_irq_hex_mask(read_text("/proc/irq/default_smp_affinity", 64));
+            struct IrqCandidate {
+                long irq;
+                std::string name;
+                std::string path;
+                std::string orig_raw;
+                unsigned long long current;
+                unsigned long long target;
+            };
+            std::vector<IrqCandidate> candidates;
+            std::istringstream lines(interrupts);
+            std::string line;
+            while (std::getline(lines, line)) {
+                size_t colon = line.find(':');
+                if (colon == std::string::npos) continue;
+                std::string num = trim(line.substr(0, colon));
+                if (num.empty()) continue;
+                bool digits_only = true;
+                for (char c : num) {
+                    if (c < '0' || c > '9') {
+                        digits_only = false;
+                        break;
+                    }
+                }
+                if (!digits_only) continue;
+                long irq = strtol(num.c_str(), nullptr, 10);
+                if (irq <= 0) continue;
+                std::istringstream tokens(line.substr(colon + 1));
+                std::string tok, name;
+                while (tokens >> tok) name = tok;
+                name = trim(name);
+                if (name.empty() || !is_touch_display_irq_name(name)) continue;
+                std::string path = "/proc/irq/" + std::to_string(irq) + "/smp_affinity";
+                std::string raw = trim(read_text(path, 128));
+                unsigned long long current = parse_irq_hex_mask(raw);
+                if (current == 0 || !writable(path)) continue;
+                if (current == g_hw.cpu.big_mask) {
+                    LOGD("irq", "skip irq=%ld name=%s: already big", irq, name.c_str());
+                    continue;
+                }
+                if (current != default_mask && current != online_mask) {
+                    LOGD("irq", "skip irq=%ld name=%s: custom mask %s", irq, name.c_str(),
+                         format_irq_mask_hex(current).c_str());
+                    continue;
+                }
+                unsigned long long target = g_hw.cpu.big_mask & online_mask;
+                if (target == 0 || target == current) continue;
+                IrqCandidate c;
+                c.irq = irq;
+                c.name = name;
+                c.path = path;
+                c.orig_raw = raw;
+                c.current = current;
+                c.target = target;
+                candidates.push_back(c);
+            }
+            if (candidates.empty()) {
+                LOGI("irq", "no unpinned touch/display IRQs to move; skipping");
+            } else {
+                std::ostringstream jos;
+                for (const auto& c : candidates) {
+                    jos << c.path << '\t' << c.orig_raw << '\n';
+                }
+                int applied_count = 0;
+                std::string applied_names;
+                if (!write_atomic(g_paths.state + "/irq.tsv", jos.str())) {
+                    errors.push_back("cannot persist irq journal");
+                    irq_ok = false;
+                } else {
+                    for (const auto& c : candidates) {
+                        std::string target_hex = format_irq_mask_hex(c.target);
+                        if (!write_sys(c.path, target_hex)) {
+                            LOGW("irq", "irq=%d name=%s write failed: %s (skipped)",
+                                 static_cast<int>(c.irq), c.name.c_str(), strerror(errno));
+                            continue;
+                        }
+                        std::string readback = trim(read_text(c.path, 64));
+                        unsigned long long got = parse_irq_hex_mask(readback);
+                        // Some MTK IRQ controllers clamp a multi-CPU mask to a
+                        // single CPU; accept any non-empty subset of big cores.
+                        if (got == 0 || (got & c.target) != got) {
+                            LOGW("irq", "irq=%d name=%s readback mismatch (got=%s want=%s, skipped)",
+                                 static_cast<int>(c.irq), c.name.c_str(),
+                                 format_irq_mask_hex(got).c_str(), target_hex.c_str());
+                            continue;
+                        }
+                        applied_count++;
+                        if (!applied_names.empty()) applied_names += ",";
+                        applied_names += c.name;
+                        LOGI("irq", "irq=%d name=%s mask=%s -> %s (got=%s)",
+                             static_cast<int>(c.irq), c.name.c_str(),
+                             format_irq_mask_hex(c.current).c_str(), target_hex.c_str(),
+                             format_irq_mask_hex(got).c_str());
+                    }
+                }
+                if (g_trace_open) {
+                    std::lock_guard<std::mutex> lk(g_status_mu);
+                    g_trace.irq_supported = true;
+                    g_trace.irq_applied = applied_count > 0;
+                    g_trace.irq_count = applied_count;
+                    g_trace.irq_names = applied_names;
+                }
+            }
+        }
+    }
+    trace_phase("irq", irq_ok);
+
     const int64_t freeze_started = now_ms();
     bool freezer_ok = freeze_user_processes(cfg, targets, whitelist, top_pid, top_uid, frozen);
     int frozen_count = static_cast<int>(frozen.size());
     g_frozen_now.store(frozen_count);
     trace_phase("freeze", freezer_ok);
+    // Trim phase success = no trim failures (or trim disabled)
+    bool trim_phase_ok = true;
+    {
+        std::lock_guard<std::mutex> lk(g_status_mu);
+        trim_phase_ok = (g_trace.trim_failed == 0);
+    }
+    trace_phase("trim", trim_phase_ok);
+
+    // Shared cgroup Shield (Step 1.4) - apply after freeze attempts
+    std::vector<ShieldEntry> shield_entries;
+    bool shield_ok = true;
+    if (cfg.enable_shield) {
+        shield_ok = apply_shared_cgroup_shield(cfg, targets, whitelist, top_pid, top_uid, shield_entries, errors);
+    }
+    trace_phase("shield", shield_ok);
 
     trace_set_peak(take_snapshot(fg));
     {
@@ -4569,7 +6005,9 @@ static void full_boost(const std::string& reason, const Config& cfg, bool force 
     int64_t last_context_check = 0;
 
     auto restore_hardware = [&]() {
-        bool ok = restore_cpu_journal(restore_errors);
+        bool ok = restore_stune_journal(restore_errors);  // schedtune restore before others
+        ok = restore_irq_journal(restore_errors) && ok;
+        ok = restore_cpu_journal(restore_errors) && ok;
         ok = restore_gpu_journal(restore_errors) && ok;
         ok = restore_ra_journal(restore_errors) && ok;
         ok = restore_proc_priorities(PrioScope::Foreground, restore_errors) && ok;
@@ -4579,6 +6017,8 @@ static void full_boost(const std::string& reason, const Config& cfg, bool force 
     auto restore_background = [&]() {
         bool ok = thaw_all(frozen);
         g_frozen_now.store(static_cast<int>(frozen.size()));
+        // shield restore runs after thaw (per spec)
+        ok = restore_shield_journal(restore_errors) && ok;
         ok = restore_proc_priorities(PrioScope::Background, restore_errors) && ok;
         return ok;
     };
@@ -4615,6 +6055,14 @@ static void full_boost(const std::string& reason, const Config& cfg, bool force 
     }
     if (!hardware_restored) hardware_ok = restore_hardware();
     if (!background_restored) background_ok = restore_background();
+
+    // Mark stune as restored if hardware restore succeeded and stune was applied
+    if (g_trace_open) {
+        std::lock_guard<std::mutex> lk(g_status_mu);
+        g_trace.stune_restored = hardware_ok && g_trace.stune_applied;
+        g_trace.shield_restored = background_ok && g_trace.shield_supported;
+        g_trace.irq_restored = hardware_ok && g_trace.irq_applied;
+    }
 
     for (const auto& e : errors) LOGW("boost", "%s", e.c_str());
     bool restore_ok = hardware_ok && background_ok && restore_errors.empty();
@@ -5179,6 +6627,12 @@ class Daemon {
         LOGI("hw", "storage=%zu backlight=%s vibrator=%s wifi=%s cgroup=%s",
              g_hw.storage.size(), g_hw.backlight.c_str(), g_hw.vibrator.c_str(),
              g_hw.wifi.c_str(), g_hw.cgroup.c_str());
+        int dram_nodes = 0;
+        if (exists("/proc/perfmgr/boost_ctrl/dram_ctrl/ddr")) dram_nodes++;
+        if (exists("/proc/perfmgr/boost_ctrl/dram_ctrl/dram")) dram_nodes++;
+        LOGI("hw", "perfmgr found=%s mode=log_only gaming_mode=%s dram_nodes=%d",
+             exists("/proc/perfmgr") ? "/proc/perfmgr" : "absent",
+             exists("/proc/perfmgr/gaming_mode") ? "present" : "absent", dram_nodes);
     }
 
     bool open_sensor() {
@@ -5694,8 +7148,315 @@ static bool selftest() {
     check(glob_match("com.foo*", "com.foobar") && !glob_match("com.foo*", "org.bar"),
           "whitelist glob match");
 
-    check(!Config().enable_freeze, "config: process freeze disabled by default");
+    check(Config().enable_freeze, "config: process freeze enabled by default");
     check(!Config().enable_single_peak, "config: single strong peak disabled by default");
+    check(Config().enable_thread_affinity, "config: thread affinity enabled by default");
+    check(Config().enable_trim_before_freeze, "config: trim before freeze enabled by default");
+    check(!Config().enable_compact, "config: compact disabled by default");
+    check(Config().enable_schedtune, "config: schedtune enabled by default");
+    check(Config().schedtune_boost == 80, "config: schedtune_boost default 80");
+    check(Config().enable_shield, "config: shield enabled by default");
+    check(Config().enable_overlay_trigger, "config: overlay trigger enabled by default");
+    check(Config().trim_timeout_ms == 500, "config: trim_timeout_ms default 500");
+    check(Config().trim_total_budget_ms == 3000, "config: trim_total_budget_ms default 3000");
+
+    // Trim config parsing
+    {
+        Config cfg;
+        bool b = cfg.enable_trim_before_freeze;
+        parse_bool("false", b);
+        check(!b, "config: enable_trim_before_freeze parses false");
+        b = cfg.enable_trim_before_freeze;
+        parse_bool("true", b);
+        check(b, "config: enable_trim_before_freeze parses true");
+        b = cfg.enable_compact;
+        parse_bool("false", b);
+        check(!b, "config: enable_compact parses false");
+        b = cfg.enable_compact;
+        parse_bool("true", b);
+        check(b, "config: enable_compact parses true");
+        long long v = strtoll("100", nullptr, 10);
+        check(clamp_int(v, 100, 5000) == 100, "config: trim_timeout_ms clamps to 100");
+        v = strtoll("5000", nullptr, 10);
+        check(clamp_int(v, 100, 5000) == 5000, "config: trim_timeout_ms clamps to 5000");
+        v = strtoll("50", nullptr, 10);
+        check(clamp_int(v, 100, 5000) == 100, "config: trim_timeout_ms clamps below 100");
+        v = strtoll("10000", nullptr, 10);
+        check(clamp_int(v, 100, 5000) == 5000, "config: trim_timeout_ms clamps above 5000");
+        v = strtoll("500", nullptr, 10);
+        check(clamp_int(v, 500, 15000) == 500, "config: trim_total_budget_ms clamps to 500");
+        v = strtoll("15000", nullptr, 10);
+        check(clamp_int(v, 500, 15000) == 15000, "config: trim_total_budget_ms clamps to 15000");
+        v = strtoll("100", nullptr, 10);
+        check(clamp_int(v, 500, 15000) == 500, "config: trim_total_budget_ms clamps below 500");
+        v = strtoll("20000", nullptr, 10);
+        check(clamp_int(v, 500, 15000) == 15000, "config: trim_total_budget_ms clamps above 15000");
+    }
+
+    // Schedtune config parsing
+    {
+        Config cfg;
+        bool b = cfg.enable_schedtune;
+        parse_bool("false", b);
+        check(!b, "config: enable_schedtune parses false");
+        b = cfg.enable_schedtune;
+        parse_bool("true", b);
+        check(b, "config: enable_schedtune parses true");
+        b = cfg.enable_schedtune;
+        parse_bool("0", b);
+        check(!b, "config: enable_schedtune parses 0");
+        b = cfg.enable_schedtune;
+        parse_bool("1", b);
+        check(b, "config: enable_schedtune parses 1");
+        long long v = strtoll("-5", nullptr, 10);
+        check(clamp_int(v, 0, 100) == 0, "config: schedtune_boost clamps below 0");
+        v = strtoll("150", nullptr, 10);
+        check(clamp_int(v, 0, 100) == 100, "config: schedtune_boost clamps above 100");
+        v = strtoll("50", nullptr, 10);
+        check(clamp_int(v, 0, 100) == 50, "config: schedtune_boost clamps to 50");
+        v = strtoll("100", nullptr, 10);
+        check(clamp_int(v, 0, 100) == 100, "config: schedtune_boost clamps to 100");
+    }
+
+    // Shield config parsing
+    {
+        Config cfg;
+        bool b = cfg.enable_shield;
+        parse_bool("false", b);
+        check(!b, "config: enable_shield parses false");
+        b = cfg.enable_shield;
+        parse_bool("true", b);
+        check(b, "config: enable_shield parses true");
+        b = cfg.enable_shield;
+        parse_bool("0", b);
+        check(!b, "config: enable_shield parses 0");
+        b = cfg.enable_shield;
+        parse_bool("1", b);
+        check(b, "config: enable_shield parses 1");
+    }
+
+    // Overlay trigger config parsing
+    {
+        Config cfg;
+        bool b = cfg.enable_overlay_trigger;
+        parse_bool("false", b);
+        check(!b, "config: enable_overlay_trigger parses false");
+        b = cfg.enable_overlay_trigger;
+        parse_bool("true", b);
+        check(b, "config: enable_overlay_trigger parses true");
+        b = cfg.enable_overlay_trigger;
+        parse_bool("0", b);
+        check(!b, "config: enable_overlay_trigger parses 0");
+        b = cfg.enable_overlay_trigger;
+        parse_bool("1", b);
+        check(b, "config: enable_overlay_trigger parses 1");
+    }
+
+    // trace_json includes overlay fields
+    {
+        BoostTrace t;
+        t.overlay_triggered = true;
+        t.overlay_phase_ok = true;
+        std::string tj = trace_json(t);
+        check(contains(tj, "\"overlay\":{\"triggered\":true,\"ok\":true}"),
+              "trace_json: overlay fields present and correct");
+        t.overlay_triggered = false;
+        t.overlay_phase_ok = false;
+        std::string tj2 = trace_json(t);
+        check(contains(tj2, "\"overlay\":{\"triggered\":false,\"ok\":false}"),
+              "trace_json: overlay fields false by default");
+    }
+
+    // trace_phase("overlay") sets overlay_phase_ok
+    {
+        g_trace = BoostTrace{};
+        g_trace_open = true;
+        trace_phase("overlay", true);
+        check(g_trace.overlay_phase_ok == true, "trace_phase: overlay_phase_ok set to true");
+        trace_phase("overlay", false);
+        check(g_trace.overlay_phase_ok == false, "trace_phase: overlay_phase_ok set to false");
+        g_trace_open = false;
+        g_trace = BoostTrace{};
+    }
+
+    // Companion overlay argv builder and protection
+    {
+        std::vector<std::string> am = build_overlay_trigger_args(true, "/system/bin/am", 12345);
+        check(am.size() == 11 && am[0] == "/system/bin/am" && am[1] == "broadcast" &&
+                  am[2] == "-f" && am[3] == "0x00000020" &&
+                  am[4] == "-a" && am[5] == kOverlayTriggerAction &&
+                  am[6] == "-n" && am[7] == kOverlayTriggerComponent &&
+                  am[8] == "--es" && am[9] == "token" && am[10] == "12345",
+              "overlay: am argv assembled correctly");
+        std::vector<std::string> cmd = build_overlay_trigger_args(false, "/system/bin/cmd", 99);
+        check(cmd.size() == 12 && cmd[0] == "/system/bin/cmd" && cmd[1] == "activity" &&
+                  cmd[2] == "broadcast" && cmd[3] == "-f" &&
+                  cmd[4] == "0x00000020" && cmd[5] == "-a" &&
+                  cmd[6] == kOverlayTriggerAction && cmd[7] == "-n" &&
+                  cmd[8] == kOverlayTriggerComponent && cmd[9] == "--es" &&
+                  cmd[10] == "token" && cmd[11] == "99",
+              "overlay: cmd fallback argv assembled correctly");
+        check(protected_process(kOverlayPackage, kOverlayPackage),
+              "overlay: companion package protected from freeze/renice");
+        check(!protected_process("com.example.app", "com.example.app"),
+              "overlay: ordinary app not marked protected");
+        check(is_foreground_protected(kOverlayPackage),
+              "overlay: companion package never selected as foreground app");
+        TargetProc t;
+        t.pid = 2147480000;
+        t.uid = 10999;
+        t.oom = 500;
+        t.comm = "shakeboost.overlay";
+        t.cmdline = kOverlayPackage;
+        std::vector<std::string> empty_wl;
+        check(!is_user_target(t, empty_wl),
+              "overlay: companion package excluded from user targets");
+        TargetProc ok;
+        ok.pid = 2147480001;
+        ok.uid = 10999;
+        ok.oom = 500;
+        ok.comm = "example";
+        ok.cmdline = "com.example.app";
+        check(is_user_target(ok, empty_wl), "overlay: ordinary app remains a user target");
+        Config disabled;
+        disabled.enable_overlay_trigger = false;
+        check(spawn_overlay_trigger(disabled),
+              "overlay: disabled trigger returns true without spawning");
+    }
+
+    // trace_json includes stune fields
+    {
+        g_trace_open = true;
+        g_trace.stune_supported = true;
+        g_trace.stune_applied = true;
+        g_trace.stune_restored = false;
+        g_trace.stune_before_boost = "0";
+        g_trace.stune_before_prefer = "0";
+        g_trace.stune_applied_boost = "80";
+        g_trace.stune_applied_prefer = "1";
+        std::string tj = trace_json(g_trace);
+        check(contains(tj, "\"stune\":{") && contains(tj, "\"supported\":true") &&
+              contains(tj, "\"applied\":true") && contains(tj, "\"restored\":false") &&
+              contains(tj, "\"before\":{\"boost\":\"0\",\"prefer_idle\":\"0\"}") &&
+              contains(tj, "\"target\":{\"boost\":\"80\",\"prefer_idle\":\"1\"}"),
+              "trace_json: stune fields present and correct");
+        g_trace_open = false;
+    }
+
+    // trace_phase("stune") sets stune_phase_ok
+    {
+        g_trace_open = true;
+        trace_phase("stune", true);
+        check(g_trace.stune_phase_ok == true, "trace_phase: stune_phase_ok set to true");
+        trace_phase("stune", false);
+        check(g_trace.stune_phase_ok == false, "trace_phase: stune_phase_ok set to false");
+        g_trace_open = false;
+    }
+
+    // trace_json includes shield fields
+    {
+        g_trace_open = true;
+        g_trace.shield_supported = true;
+        g_trace.shield_restored = false;
+        g_trace.shield_groups = 2;
+        g_trace.shield_controls = 5;
+        g_trace.shield_failed = 1;
+        std::string tj = trace_json(g_trace);
+        check(contains(tj, "\"shield\":{") && contains(tj, "\"supported\":true") &&
+              contains(tj, "\"restored\":false") &&
+              contains(tj, "\"groups\":2") && contains(tj, "\"controls\":5") && contains(tj, "\"failed\":1"),
+              "trace_json: shield fields present and correct");
+        g_trace_open = false;
+    }
+
+    // trace_phase("shield") sets shield_phase_ok
+    {
+        g_trace_open = true;
+        trace_phase("shield", true);
+        check(g_trace.shield_phase_ok == true, "trace_phase: shield_phase_ok set to true");
+        trace_phase("shield", false);
+        check(g_trace.shield_phase_ok == false, "trace_phase: shield_phase_ok set to false");
+        g_trace_open = false;
+    }
+
+    // trim_process_identifier helper tests
+    {
+        TargetProc t;
+        t.cmdline = "com.example.app";
+        check(trim_process_identifier(t) == "com.example.app", "trim_id: simple package");
+        t.cmdline = "com.example.app:service";
+        check(trim_process_identifier(t) == "com.example.app:service", "trim_id: package with process");
+        t.cmdline = "com.foo --arg";
+        check(trim_process_identifier(t) == "com.foo", "trim_id: first token only");
+        t.cmdline = "";
+        check(trim_process_identifier(t).empty(), "trim_id: empty cmdline -> empty");
+        t.cmdline = "/system/bin/sh";
+        check(trim_process_identifier(t).empty(), "trim_id: leading slash rejected");
+        t.cmdline = "-invalid";
+        check(trim_process_identifier(t).empty(), "trim_id: leading dash rejected");
+        t.cmdline = "com.valid";
+        t.cmdline[0] = '\x01';
+        check(trim_process_identifier(t).empty(), "trim_id: control char rejected");
+        t.cmdline = std::string(300, 'a');
+        check(trim_process_identifier(t).empty(), "trim_id: too long rejected");
+    }
+
+    // trace_phase("trim") must not reset trim_failed/trim_ok/trim_attempted
+    {
+        g_trace_open = true;
+        g_trace.trim_failed = 5;
+        g_trace.trim_ok = 3;
+        g_trace.trim_attempted = 10;
+        trace_phase("trim", false);
+        check(g_trace.trim_failed == 5 && g_trace.trim_ok == 3 && g_trace.trim_attempted == 10,
+              "trace_phase: trim phase does not reset trim_failed/trim_ok/trim_attempted");
+        check(g_trace.trim_phase_ok == false, "trace_phase: trim_phase_ok set correctly");
+        g_trace_open = false;
+    }
+
+    // Thread affinity comm matching tests
+    check(is_ui_thread_comm("RenderThread"), "affinity: RenderThread matches");
+    check(is_ui_thread_comm("hwuiTask0"), "affinity: hwuiTask0 matches");
+    check(is_ui_thread_comm("hwuiTask1"), "affinity: hwuiTask1 matches");
+    check(is_ui_thread_comm("hwuiTask99"), "affinity: hwuiTask99 matches");
+    check(!is_ui_thread_comm("renderthread"), "affinity: case-sensitive RenderThread");
+    check(!is_ui_thread_comm("HwuiTask0"), "affinity: case-sensitive hwuiTask");
+    check(!is_ui_thread_comm("Binder:123_1"), "affinity: binder thread rejected");
+    check(!is_ui_thread_comm("main"), "affinity: main thread rejected");
+
+    check(is_input_dispatcher_comm("InputDispatcher"), "affinity: InputDispatcher matches");
+    check(!is_input_dispatcher_comm("inputdispatcher"), "affinity: InputDispatcher case-sensitive");
+    check(!is_input_dispatcher_comm("InputReader"), "affinity: InputReader rejected");
+
+    check(is_surfaceflinger_main_comm("surfaceflinger"), "affinity: surfaceflinger main matches");
+    check(!is_surfaceflinger_main_comm("app"), "affinity: surfaceflinger EventThread rejected");
+    check(!is_surfaceflinger_main_comm("appSf"), "affinity: surfaceflinger appSf rejected");
+    check(!is_surfaceflinger_main_comm("Binder:123_1"), "affinity: surfaceflinger binder rejected");
+
+    // Thread affinity config parsing
+    {
+        Config cfg;
+        bool b = cfg.enable_thread_affinity;
+        parse_bool("false", b);
+        check(!b, "config: enable_thread_affinity parses false");
+        b = cfg.enable_thread_affinity;
+        parse_bool("true", b);
+        check(b, "config: enable_thread_affinity parses true");
+        b = cfg.enable_thread_affinity;
+        parse_bool("0", b);
+        check(!b, "config: enable_thread_affinity parses 0");
+        b = cfg.enable_thread_affinity;
+        parse_bool("1", b);
+        check(b, "config: enable_thread_affinity parses 1");
+    }
+
+    // proc_task_starttime test: for current thread (TID == PID in single-threaded test), proc_task_starttime should equal proc_starttime
+    {
+        unsigned long long main_start = proc_starttime(getpid());
+        unsigned long long task_start = proc_task_starttime(getpid(), static_cast<pid_t>(syscall(SYS_gettid)));
+        check(main_start > 0 && task_start > 0 && main_start == task_start,
+              "proc_task_starttime: matches proc_starttime for main thread (TID==PID)");
+    }
 
     Config std_cfg;
     std_cfg.detector_profile = "standard";
@@ -6022,6 +7783,14 @@ static bool selftest() {
               .context == "launcher",
           "foreground: top-app launcher wins over fallback service");
 
+    check(select_foreground({fg_cand(3357, 10386, 0, "app.lawnchair.play",
+                                     "/dev/stune/top-app/cgroup.procs"),
+                             fg_cand(12802, 10309, 0,
+                                     "com.google.android.googlequicksearchbox:googleapp",
+                                     "/dev/stune/top-app/cgroup.procs")})
+              .context == "launcher",
+          "foreground: top-app launcher wins over equal-oom stale app");
+
     check(select_foreground({}).context == "unknown", "foreground: empty is unknown");
 
     check(achievable_affinity(0xffULL, 0x0fULL) == 0x0fULL &&
@@ -6085,6 +7854,223 @@ static bool selftest() {
         }
         g_paths.state = old_state;
         check(ok, "R21: GPU governor restore is not frequency-scaled");
+    }
+
+    // Stune (schedtune) journal restore test
+    {
+        std::string old_state = g_paths.state;
+        std::string root = make_selftest_dir();
+        bool ok = !root.empty();
+        if (ok) {
+            g_paths.state = root;
+            // Create two writable regular files to simulate stune nodes
+            std::string boost_path = root + "/schedtune.boost";
+            std::string prefer_path = root + "/schedtune.prefer_idle";
+            write_atomic(boost_path, "0\n");
+            write_atomic(prefer_path, "0\n");
+            write_atomic(root + "/stune.tsv", boost_path + "\t0\n" + prefer_path + "\t0\n");
+            // Modify the files
+            write_atomic(boost_path, "80\n");
+            write_atomic(prefer_path, "1\n");
+            std::vector<std::string> errors;
+            ok = restore_stune_journal(errors) && trim(read_text(boost_path)) == "0" &&
+                 trim(read_text(prefer_path)) == "0" && !exists(root + "/stune.tsv");
+            remove_selftest_dir(root);
+        }
+        g_paths.state = old_state;
+        check(ok, "stune: journal restore works for regular files");
+    }
+
+    // Stune malformed journal row preserved
+    {
+        std::string old_state = g_paths.state;
+        std::string root = make_selftest_dir();
+        bool ok = !root.empty();
+        if (ok) {
+            g_paths.state = root;
+            write_atomic(root + "/stune.tsv", "malformed\n");
+            std::vector<std::string> errors;
+            bool restored = restore_stune_journal(errors);
+            ok = !restored && contains(read_text(root + "/stune.tsv"), "malformed") && !errors.empty();
+            remove_selftest_dir(root);
+        }
+        g_paths.state = old_state;
+        check(ok, "stune: malformed journal row preserved");
+    }
+
+    // Shield lower_value helper tests
+    {
+        long long target = 0;
+        check(shield_lower_value("cpu.shares", 1024, target) && target == 128, "shield: cpu.shares 1024 -> 128");
+        check(!shield_lower_value("cpu.shares", 64, target), "shield: cpu.shares 64 unchanged");
+        check(shield_lower_value("cpu.weight", 100, target) && target == 20, "shield: cpu.weight 100 -> 20");
+        check(!shield_lower_value("cpu.weight", 10, target), "shield: cpu.weight 10 unchanged");
+        check(shield_lower_value("blkio.weight", 500, target) && target == 100, "shield: blkio.weight 500 -> 100");
+        check(!shield_lower_value("blkio.weight", 50, target), "shield: blkio.weight 50 unchanged");
+        check(shield_lower_value("blkio.bfq.weight", 100, target) && target == 10, "shield: blkio.bfq.weight 100 -> 10");
+        check(!shield_lower_value("blkio.bfq.weight", 5, target), "shield: blkio.bfq.weight 5 unchanged");
+        check(shield_lower_value("io.weight", 100, target) && target == 10, "shield: io.weight 100 -> 10");
+        check(!shield_lower_value("io.weight", 5, target), "shield: io.weight 5 unchanged");
+        check(!shield_lower_value("unknown.kind", 100, target), "shield: unknown kind unchanged");
+    }
+
+    // Shield (schedtune) journal restore test
+    {
+        std::string old_state = g_paths.state;
+        std::string root = make_selftest_dir();
+        bool ok = !root.empty();
+        if (ok) {
+            g_paths.state = root;
+            // Create two writable regular files to simulate shield nodes
+            std::string cpu_shares_path = root + "/cpu.shares";
+            std::string io_weight_path = root + "/io.weight";
+            write_atomic(cpu_shares_path, "1024\n");
+            write_atomic(io_weight_path, "100\n");
+            write_atomic(root + "/shield.tsv", cpu_shares_path + "\t1024\n" + io_weight_path + "\t100\n");
+            // Modify the files
+            write_atomic(cpu_shares_path, "128\n");
+            write_atomic(io_weight_path, "10\n");
+            std::vector<std::string> errors;
+            ok = restore_shield_journal(errors) && trim(read_text(cpu_shares_path)) == "1024" &&
+                 trim(read_text(io_weight_path)) == "100" && !exists(root + "/shield.tsv");
+            remove_selftest_dir(root);
+        }
+        g_paths.state = old_state;
+        check(ok, "shield: journal restore works for regular files");
+    }
+
+    // Shield malformed journal row preserved
+    {
+        std::string old_state = g_paths.state;
+        std::string root = make_selftest_dir();
+        bool ok = !root.empty();
+        if (ok) {
+            g_paths.state = root;
+            write_atomic(root + "/shield.tsv", "malformed\n");
+            std::vector<std::string> errors;
+            bool restored = restore_shield_journal(errors);
+            ok = !restored && contains(read_text(root + "/shield.tsv"), "malformed") && !errors.empty();
+            remove_selftest_dir(root);
+        }
+        g_paths.state = old_state;
+        check(ok, "shield: malformed journal row preserved");
+    }
+
+    // IRQ affinity config parsing
+    {
+        Config cfg;
+        check(cfg.enable_irq_affinity, "config: enable_irq_affinity enabled by default");
+        bool b = cfg.enable_irq_affinity;
+        parse_bool("false", b);
+        check(!b, "config: enable_irq_affinity parses false");
+        b = cfg.enable_irq_affinity;
+        parse_bool("true", b);
+        check(b, "config: enable_irq_affinity parses true");
+        b = cfg.enable_irq_affinity;
+        parse_bool("0", b);
+        check(!b, "config: enable_irq_affinity parses 0");
+        b = cfg.enable_irq_affinity;
+        parse_bool("1", b);
+        check(b, "config: enable_irq_affinity parses 1");
+    }
+
+    // IRQ name filtering
+    check(is_touch_display_irq_name("nvt-ts-spi"), "irq name: nvt-ts-spi matches");
+    check(is_touch_display_irq_name("dsi0"), "irq name: dsi0 matches");
+    check(is_touch_display_irq_name("ovl0"), "irq name: ovl0 matches");
+    check(is_touch_display_irq_name("ovl0_2l"), "irq name: ovl0_2l matches");
+    check(is_touch_display_irq_name("mutex"), "irq name: mutex matches");
+    check(is_touch_display_irq_name("goodix-ts"), "irq name: goodix-ts matches");
+    check(is_touch_display_irq_name("focaltech"), "irq name: focaltech matches");
+    check(!is_touch_display_irq_name("arch_timer"), "irq name: arch_timer rejected");
+    check(!is_touch_display_irq_name("mtk-kpd"), "irq name: mtk-kpd rejected");
+    check(!is_touch_display_irq_name("fingerprint"), "irq name: fingerprint rejected");
+    check(!is_touch_display_irq_name("wlan0"), "irq name: wlan0 rejected");
+    check(!is_touch_display_irq_name("mtk-thermal"), "irq name: mtk-thermal rejected");
+    check(!is_touch_display_irq_name("5-0034"), "irq name: 5-0034 rejected");
+    check(!is_touch_display_irq_name("accdet"), "irq name: accdet rejected");
+    check(!is_touch_display_irq_name("pwrkey"), "irq name: pwrkey rejected");
+
+    // IRQ hex mask parse/format
+    check(parse_irq_hex_mask("01") == 1ULL, "irq mask: 01 -> 1");
+    check(parse_irq_hex_mask("10") == 0x10ULL, "irq mask: 10 -> 0x10");
+    check(parse_irq_hex_mask("40") == 0x40ULL, "irq mask: 40 -> 0x40");
+    check(parse_irq_hex_mask("c0") == 0xc0ULL, "irq mask: c0 -> 0xc0");
+    check(parse_irq_hex_mask("000000c0") == 0xc0ULL, "irq mask: 000000c0 -> 0xc0");
+    check(parse_irq_hex_mask("") == 0ULL, "irq mask: empty -> 0");
+    check(parse_irq_hex_mask("garbage") == 0ULL, "irq mask: garbage -> 0");
+    check(format_irq_mask_hex(0) == "0" && format_irq_mask_hex(0xc0) == "c0",
+          "irq mask: format hex");
+    check(parse_irq_hex_mask(format_irq_mask_hex(0x40)) == 0x40ULL &&
+              parse_irq_hex_mask(format_irq_mask_hex(0x1)) == 1ULL,
+          "irq mask: format roundtrip");
+
+    // IRQ journal restore test on regular files
+    {
+        std::string old_state = g_paths.state;
+        std::string root = make_selftest_dir();
+        bool ok = !root.empty();
+        if (ok) {
+            g_paths.state = root;
+            std::string first = root + "/smp_affinity_1";
+            std::string second = root + "/smp_affinity_2";
+            write_atomic(first, "01\n");
+            write_atomic(second, "01\n");
+            write_atomic(root + "/irq.tsv", first + "\t01\n" + second + "\t01\n");
+            write_atomic(first, "c0\n");
+            write_atomic(second, "c0\n");
+            std::vector<std::string> errors;
+            ok = restore_irq_journal(errors) && errors.empty() &&
+                 trim(read_text(first)) == "01" && trim(read_text(second)) == "01" &&
+                 !exists(root + "/irq.tsv");
+            remove_selftest_dir(root);
+        }
+        g_paths.state = old_state;
+        check(ok, "irq: journal restore works for regular files");
+    }
+
+    // IRQ malformed journal row preserved
+    {
+        std::string old_state = g_paths.state;
+        std::string root = make_selftest_dir();
+        bool ok = !root.empty();
+        if (ok) {
+            g_paths.state = root;
+            write_atomic(root + "/irq.tsv", "bad\n");
+            std::vector<std::string> errors;
+            bool restored = restore_irq_journal(errors);
+            ok = !restored && contains(read_text(root + "/irq.tsv"), "bad") && !errors.empty();
+            remove_selftest_dir(root);
+        }
+        g_paths.state = old_state;
+        check(ok, "irq: malformed journal row preserved");
+    }
+
+    // trace_json includes irq fields
+    {
+        g_trace_open = true;
+        g_trace.irq_supported = true;
+        g_trace.irq_applied = true;
+        g_trace.irq_restored = false;
+        g_trace.irq_count = 2;
+        g_trace.irq_names = "nvt-ts-spi,dsi0";
+        std::string tj = trace_json(g_trace);
+        check(contains(tj, "\"irq\":{") && contains(tj, "\"supported\":true") &&
+                  contains(tj, "\"applied\":true") && contains(tj, "\"restored\":false") &&
+                  contains(tj, "\"count\":2") &&
+                  contains(tj, "\"names\":\"nvt-ts-spi,dsi0\""),
+              "trace_json: irq fields present and correct");
+        g_trace_open = false;
+    }
+
+    // trace_phase("irq") sets irq_phase_ok
+    {
+        g_trace_open = true;
+        trace_phase("irq", true);
+        check(g_trace.irq_phase_ok == true, "trace_phase: irq_phase_ok set to true");
+        trace_phase("irq", false);
+        check(g_trace.irq_phase_ok == false, "trace_phase: irq_phase_ok set to false");
+        g_trace_open = false;
     }
 
     // R21 regression: a malformed scoped row must remain for the next recovery.

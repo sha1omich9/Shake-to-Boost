@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# Shake-to-Boost v2.1.1 uninstaller.
+# Shake-to-Boost v2.2.0 uninstaller.
 # Stops supervisor and daemon, waits for daemon rollback, runs binary restore
 # and a verified shell fallback, then removes runtime only when all journals
 # are resolved.
@@ -49,7 +49,7 @@ else
 fi
 
 journal_left=0
-for f in frozen.tsv proc_prio.tsv cpu.tsv gpu.tsv read_ahead.tsv wifi.tsv; do
+for f in stune.tsv irq.tsv frozen.tsv shield.tsv proc_prio.tsv cpu.tsv gpu.tsv read_ahead.tsv wifi.tsv; do
     [ -s "$STATE/$f" ] && journal_left=1
 done
 
@@ -58,6 +58,17 @@ if [ "$failed" -eq 0 ] && [ "$journal_left" -eq 0 ]; then
     rm -rf "$RUNDIR"
 else
     echo "shake_boost: rollback incomplete; runtime kept in $RUNDIR" >&2
+fi
+
+# Remove the companion overlay package; a missing package is not an error.
+PM_BIN=/system/bin/pm
+[ -x "$PM_BIN" ] || PM_BIN=$(command -v pm 2>/dev/null)
+if [ -n "$PM_BIN" ] && [ -x "$PM_BIN" ]; then
+    if command -v timeout >/dev/null 2>&1; then
+        timeout 30 "$PM_BIN" uninstall --user 0 com.shakeboost.overlay >/dev/null 2>&1 || true
+    else
+        "$PM_BIN" uninstall --user 0 com.shakeboost.overlay >/dev/null 2>&1 || true
+    fi
 fi
 
 exit 0

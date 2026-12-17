@@ -1,9 +1,9 @@
 #!/system/bin/sh
-# Shake-to-Boost v2.1.1 installer checks (Magisk/KernelSU customize.sh).
+# Shake-to-Boost v2.2.0 installer checks (Magisk/KernelSU customize.sh).
 
 SKIPUNZIP=0
 
-ui_print "- Shake-to-Boost v2.1.1"
+ui_print "- Shake-to-Boost v2.2.0"
 ui_print "- ABI: $(getprop ro.product.cpu.abi)"
 
 abi=$(getprop ro.product.cpu.abi 2>/dev/null)
@@ -78,6 +78,27 @@ set_perm "$BIN" 0 0 0755
 for s in service.sh supervisor.sh action.sh uninstall.sh customize.sh; do
     [ -f "$MODPATH/$s" ] && set_perm "$MODPATH/$s" 0 0 0755
 done
+
+# Quietly install/update the companion overlay APK and grant the overlay
+# permission. Failures are non-fatal: service.sh retries after boot and the
+# boost works without the animation.
+OVERLAY_APK="$MODPATH/overlay/shake_boost_overlay.apk"
+if [ -f "$OVERLAY_APK" ]; then
+    PM_BIN=/system/bin/pm
+    [ -x "$PM_BIN" ] || PM_BIN=$(command -v pm 2>/dev/null)
+    APPOPS_BIN=/system/bin/appops
+    [ -x "$APPOPS_BIN" ] || APPOPS_BIN=$(command -v appops 2>/dev/null)
+    if [ -n "$PM_BIN" ] && [ -x "$PM_BIN" ]; then
+        if command -v timeout >/dev/null 2>&1; then
+            timeout 30 "$PM_BIN" install -r --user 0 "$OVERLAY_APK" >/dev/null 2>&1 || true
+        else
+            "$PM_BIN" install -r --user 0 "$OVERLAY_APK" >/dev/null 2>&1 || true
+        fi
+        if [ -n "$APPOPS_BIN" ] && [ -x "$APPOPS_BIN" ]; then
+            "$APPOPS_BIN" set --user 0 com.shakeboost.overlay SYSTEM_ALERT_WINDOW allow >/dev/null 2>&1 || true
+        fi
+    fi
+fi
 
 mkdir -p /data/adb/shake_boost/state /data/adb/shake_boost/logs 2>/dev/null
 chmod 0700 /data/adb/shake_boost /data/adb/shake_boost/state 2>/dev/null

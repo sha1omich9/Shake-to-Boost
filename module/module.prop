@@ -1,6 +1,6 @@
 id=shake_boost
 name=Shake-to-Boost
-version=v2.1.1
-versionCode=211
+version=v2.2.0
+versionCode=220
 author=sha1omich9
-description=Universal ARM64 shake-to-boost: calibrated accelerometer detector, launcher-safe minimal mode, user-process cgroup freezer and CPU/GPU/read-ahead boost.
+description=Universal ARM64 shake-to-boost v2.2: calibrated accelerometer detector, thread-level UX affinity, trim-before-freeze, EAS schedtune, IRQ affinity and hidden Nothing-style perimeter overlay.

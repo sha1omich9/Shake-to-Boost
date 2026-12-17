@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.shakeboost.overlay"
+    android:versionCode="220"
+    android:versionName="2.2.0">
+
+    <uses-sdk
+        android:minSdkVersion="31"
+        android:targetSdkVersion="36" />
+
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+
+    <application
+        android:label="Shake Boost Overlay"
+        android:allowBackup="false"
+        android:hardwareAccelerated="true">
+
+        <receiver
+            android:name=".OverlayTriggerReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.shakeboost.overlay.TRIGGER" />
+            </intent-filter>
+        </receiver>
+    </application>
+</manifest>
