@@ -35,10 +35,8 @@ When you shake your phone, the module:
 - temporarily freezes apps in the background so they stop taking power;
 - after about 10 seconds, puts everything back the way it was.
 
-Works only on:
-- **Redmi Note 8 Pro** (`begonia`, MediaTek Helio G90T)
-- **Project Infinity X 3.8** (Android 16)
-- **Magisk** root
+Made for **Redmi Note 8 Pro** (`begonia`, MediaTek Helio G90T) with **Magisk** root.
+Tested on **Project Infinity X 3.8** (Android 16), but it should work on any ROM on this phone.
 
 You may see a small **Shake Boost** component in **Settings → Apps**. That's normal.
 
